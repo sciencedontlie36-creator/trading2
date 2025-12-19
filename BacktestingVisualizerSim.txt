@@ -1,0 +1,841 @@
+import tkinter as tk
+from datetime import datetime, timedelta
+import pandas as pd
+import file_manager
+from StockVisualizerAndSim import StockVisualizerAndSim
+from TradeManagerAndJournaling import TradeManager
+
+
+class BacktestingVisualizerSim:
+    """
+    Market replay simulator with integrated charting and manual trading.
+
+    Key rule:
+    - ALL timestamps are normalized to US/Eastern then tz removed (naive Eastern),
+      matching your working Backtesting.run_market_sim logic.
+    """
+
+    EASTERN_TZ = "US/Eastern"
+
+    def __init__(self, main_content_frame, sidebar_frame, back_callback):
+        self.main_frame = main_content_frame
+        self.sidebar_frame = sidebar_frame
+        self.back_callback = back_callback
+
+        self.file_manager = file_manager.FileManager()
+
+        # simulation state
+        self.selected_date = None
+        self.selected_market = None
+        self.current_time = None
+
+        # market data
+        self.symbol_df = None
+        self.baseline_prices = {}  # symbol -> baseline close
+        self.symbol_gains = {}  # symbol -> %
+
+        self.stock_cache = {}
+        self.day_cache = {}
+
+        # ⚡ Performance optimization caches
+        self.prev_day_closes = {}  # symbol -> previous day close (computed once)
+        self.day_930_closes = {}  # symbol -> 9:30 close (computed once)
+        self.last_baseline_mode = None  # tracks if we're in "prev_day" or "day_930" mode
+
+        # visualizer (chart engine)
+        self.visualizer = None
+        self.current_symbol = None
+
+        # 🔧 Resolution persistence
+        self.current_resolution = "1min"  # Persists across symbol changes
+
+        # 💰 TRADING STATE (correct architecture)
+        self.cash = 1000.0
+        self.position_qty = 0
+        self.avg_entry_price = None
+        self.entry_time = None
+        self.entry_legs = []
+        self.exit_legs = []
+        self.trade_symbol = None  # Track which symbol the open position belongs to
+
+        # ✅ CORRECT: Track all open legs per symbol (enables multiple entries + partial exits)
+        self.open_trade_legs = {}  # symbol -> list of {price, qty, time, meta}
+
+        self.trade_manager = TradeManager(self.main_frame)
+
+        self._launch_date_selection()
+
+    # ------------------------------------------------------------------
+    # UI helpers
+    # ------------------------------------------------------------------
+    def _clear_frame(self, frame):
+        for w in frame.winfo_children():
+            w.destroy()
+
+    # ------------------------------------------------------------------
+    # Timestamp normalization (MATCHES your working Backtesting.get_symbol_data)
+    # ------------------------------------------------------------------
+    def _normalize_stock_timestamps_to_eastern_naive(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Convert df['timestamp'] to US/Eastern, then drop tz info (naive Eastern).
+        This MUST match the behavior in your working Backtesting class.
+        """
+        df = df.copy()
+
+        # Parse safely. If your timestamps contain extra stuff, slice like your Backtesting does.
+        ts = pd.to_datetime(df["timestamp"].astype(str).str[:19], errors="coerce")
+
+        # If parsed timestamps are naive, treat them as Eastern.
+        if ts.dt.tz is None:
+            ts = ts.dt.tz_localize(
+                self.EASTERN_TZ,
+                ambiguous="infer",
+                nonexistent="shift_forward",
+            )
+        else:
+            ts = ts.dt.tz_convert(self.EASTERN_TZ)
+
+        # Drop timezone → naive Eastern
+        df["timestamp"] = ts.dt.tz_localize(None)
+
+        df = df.dropna(subset=["timestamp"])
+        df = df.sort_values("timestamp").reset_index(drop=True)
+        return df
+
+    # ------------------------------------------------------------------
+    # Entry: Date selection
+    # ------------------------------------------------------------------
+    def _launch_date_selection(self):
+        self._clear_frame(self.main_frame)
+        self._clear_frame(self.sidebar_frame)
+
+        tk.Label(
+            self.main_frame,
+            text="Backtesting Market Replay",
+            bg="#1c1c1c",
+            fg="white",
+            font=("Arial", 16, "bold"),
+        ).pack(pady=20)
+
+        df = self.file_manager.get_premarket_gainers_list()
+        if df is None or "timestamp" not in df.columns:
+            return
+
+        dates = sorted(df["timestamp"].astype(str).str[:10].unique(), reverse=True)
+
+        # Back button (fixed at top)
+        tk.Button(
+            self.sidebar_frame,
+            text="← Back",
+            bg="#333333",
+            fg="white",
+            relief="flat",
+            font=("Arial", 12),
+            command=self.back_callback,
+        ).pack(fill="x", padx=10, pady=8)
+
+        # Scrollable date list
+        canvas = tk.Canvas(self.sidebar_frame, bg="#1c1c1c", highlightthickness=0)
+        scrollbar = tk.Scrollbar(self.sidebar_frame, orient="vertical", command=canvas.yview)
+        scrollable_frame = tk.Frame(canvas, bg="#1c1c1c")
+
+        scrollable_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+
+        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        # Add date buttons to scrollable frame
+        for d in dates:
+            tk.Button(
+                scrollable_frame,
+                text=d,
+                bg="#555555",
+                fg="white",
+                relief="flat",
+                font=("Arial", 12),
+                command=lambda x=d: self._launch_market_selection(x),
+            ).pack(fill="x", padx=10, pady=4)
+
+    # ------------------------------------------------------------------
+    # Market selection
+    # ------------------------------------------------------------------
+    def _launch_market_selection(self, date_str):
+        self.selected_date = date_str
+        self._clear_frame(self.sidebar_frame)
+
+        tk.Button(
+            self.sidebar_frame,
+            text="← Back",
+            bg="#333333",
+            fg="white",
+            relief="flat",
+            font=("Arial", 12),
+            command=self._launch_date_selection,
+        ).pack(fill="x", padx=10, pady=8)
+
+        for market in ("Pre Market", "Day Market", "After Market"):
+            tk.Button(
+                self.sidebar_frame,
+                text=market,
+                bg="#555555",
+                fg="white",
+                relief="flat",
+                font=("Arial", 12),
+                command=lambda m=market: self._launch_symbol_view(m),
+            ).pack(fill="x", padx=10, pady=4)
+
+    # ------------------------------------------------------------------
+    # Symbol ranking view
+    # ------------------------------------------------------------------
+    def _launch_symbol_view(self, market):
+        self.selected_market = market
+        self.visualizer = None
+        self.current_symbol = None
+
+        if market == "Pre Market":
+            self.symbol_df = self.file_manager.get_premarket_gainers_list()
+            self.current_time = datetime.strptime(f"{self.selected_date} 05:10:00", "%Y-%m-%d %H:%M:%S")
+        elif market == "Day Market":
+            self.symbol_df = self.file_manager.get_day_top_gainers_list()
+            self.current_time = datetime.strptime(f"{self.selected_date} 09:31:00", "%Y-%m-%d %H:%M:%S")
+        else:
+            self.symbol_df = self.file_manager.get_aftermarket_gainers_list()
+            self.current_time = datetime.strptime(f"{self.selected_date} 16:01:00", "%Y-%m-%d %H:%M:%S")
+
+        if self.symbol_df is None or self.symbol_df.empty:
+            return
+
+        self.symbol_df = self.symbol_df[
+            self.symbol_df["timestamp"].astype(str).str[:10] == self.selected_date
+            ]
+
+        # Load and cache all symbol data
+        self._load_symbol_data()
+
+        # Compute baselines and gains
+        self._compute_baseline_prices()
+        self._recalculate_gains()
+        self._render_sidebar()
+
+        self._clear_frame(self.main_frame)
+        tk.Label(
+            self.main_frame,
+            text="Select a symbol to view chart",
+            bg="#1c1c1c",
+            fg="#888888",
+            font=("Arial", 14),
+        ).pack(expand=True)
+
+    # ------------------------------------------------------------------
+    # Data loading
+    # ------------------------------------------------------------------
+    def _load_symbol_data(self):
+        """Load and cache all symbol data + precompute baseline prices"""
+        self.stock_cache.clear()
+        self.day_cache.clear()
+        self.prev_day_closes.clear()
+        self.day_930_closes.clear()
+        self.last_baseline_mode = None
+
+        selected_date_obj = pd.to_datetime(self.selected_date).date()
+
+        for symbol in self.symbol_df["symbol"].unique():
+            df = self.file_manager.get_stock(symbol)
+            if df is None or df.empty:
+                continue
+
+            # ✅ Normalize EXACTLY like Backtesting.get_symbol_data
+            df = self._normalize_stock_timestamps_to_eastern_naive(df)
+            self.stock_cache[symbol] = df
+
+            # cache day slice
+            day_df = df[df["timestamp"].dt.date == selected_date_obj]
+            self.day_cache[symbol] = day_df.reset_index(drop=True)
+
+            # ⚡ PRECOMPUTE: Previous day close (for pre-market)
+            prev_cut = df[df["timestamp"] < pd.Timestamp(self.selected_date)]
+            if not prev_cut.empty:
+                prev_day = prev_cut["timestamp"].dt.date.max()
+                prev_rows = df[df["timestamp"].dt.date == prev_day]
+                if not prev_rows.empty:
+                    prev_rows = prev_rows[
+                        prev_rows["timestamp"].dt.strftime("%H:%M:%S") < "16:01:00"
+                        ]
+                    if not prev_rows.empty:
+                        self.prev_day_closes[symbol] = float(prev_rows.iloc[-1]["close"])
+
+            # ⚡ PRECOMPUTE: 9:30 close (for day market)
+            base = day_df[day_df["timestamp"].dt.strftime("%H:%M:%S") <= "09:30:59"]
+            if not base.empty:
+                self.day_930_closes[symbol] = float(base.iloc[-1]["close"])
+
+    # ------------------------------------------------------------------
+    # Baseline + gain logic (OPTIMIZED)
+    # ------------------------------------------------------------------
+    def _compute_baseline_prices(self):
+        """
+        Compute baseline price for each symbol based on current time.
+
+        ⚡ OPTIMIZATION: Uses precomputed caches, only switches baselines when crossing 09:31
+        """
+        ct = self.current_time
+        current_mode = "prev_day" if ct.strftime("%H:%M:%S") <= "09:30:59" else "day_930"
+
+        # ⚡ Only update baselines if we crossed the 09:31 threshold
+        if current_mode == self.last_baseline_mode and self.baseline_prices:
+            return  # No change needed
+
+        self.last_baseline_mode = current_mode
+        self.baseline_prices.clear()
+
+        if current_mode == "prev_day":
+            # Use previous day closes
+            self.baseline_prices = self.prev_day_closes.copy()
+        else:
+            # Use 9:30 closes
+            self.baseline_prices = self.day_930_closes.copy()
+
+    def _recalculate_gains(self):
+        """
+        Calculate % gain from baseline to current time.
+
+        ⚡ OPTIMIZATION: Only iterates symbols, uses cached day data
+        """
+        self.symbol_gains.clear()
+
+        for symbol, baseline in self.baseline_prices.items():
+            if baseline <= 0:
+                self.symbol_gains[symbol] = 0.0
+                continue
+
+            day_df = self.day_cache.get(symbol)
+            if day_df is None or day_df.empty:
+                self.symbol_gains[symbol] = 0.0
+                continue
+
+            # ⚡ OPTIMIZATION: Binary search would be faster, but this is acceptable
+            # Get price at current time
+            eligible = day_df[day_df["timestamp"] <= self.current_time]
+            if eligible.empty:
+                self.symbol_gains[symbol] = 0.0
+                continue
+
+            current_price = float(eligible.iloc[-1]["close"])
+            gain = (current_price - baseline) / baseline * 100
+            self.symbol_gains[symbol] = round(gain, 2)
+
+    # ------------------------------------------------------------------
+    # Time stepping (OPTIMIZED)
+    # ------------------------------------------------------------------
+    def _next(self):
+        """Move forward in time"""
+        if self.visualizer is not None:
+            # If chart is open, advance by candle
+            self.visualizer.next_candle()
+            self.current_time = self.visualizer.current_time
+        else:
+            # If no chart, advance by 1 minute (matches Backtesting behavior)
+            self.current_time += timedelta(minutes=1)
+
+        # ⚡ OPTIMIZED: Only recomputes baseline if we crossed 09:31
+        self._compute_baseline_prices()
+        self._recalculate_gains()
+        self._render_sidebar()
+        self._refresh_trade_ui()
+        self._update_chart_lines()
+
+    def _prev(self):
+        """Move backward in time"""
+        if self.visualizer is not None:
+            # If chart is open, go back by candle
+            self.visualizer.prev_candle()
+            self.current_time = self.visualizer.current_time
+        else:
+            # If no chart, go back by 1 minute
+            self.current_time -= timedelta(minutes=1)
+
+        # ⚡ OPTIMIZED: Only recomputes baseline if we crossed 09:31
+        self._compute_baseline_prices()
+        self._recalculate_gains()
+        self._render_sidebar()
+        self._refresh_trade_ui()
+        self._update_chart_lines()
+
+    # ------------------------------------------------------------------
+    # Sidebar rendering
+    # ------------------------------------------------------------------
+    def _render_sidebar(self):
+        self._clear_frame(self.sidebar_frame)
+
+        # Fixed header section
+        header_frame = tk.Frame(self.sidebar_frame, bg="#1c1c1c")
+        header_frame.pack(fill="x", side="top")
+
+        tk.Button(
+            header_frame,
+            text="← Exit",
+            bg="#333333",
+            fg="white",
+            relief="flat",
+            font=("Arial", 11),
+            command=self.back_callback,
+        ).pack(fill="x", padx=8, pady=8)
+
+        tk.Label(
+            header_frame,
+            text=f"{self.selected_market}\n{self.current_time.strftime('%Y-%m-%d %H:%M:%S')}",
+            bg="#1c1c1c",
+            fg="white",
+            font=("Arial", 11, "bold"),
+        ).pack(pady=6)
+
+        tk.Button(
+            header_frame,
+            text="⏪ Backward",
+            bg="#444444",
+            fg="white",
+            relief="flat",
+            font=("Arial", 11),
+            command=self._prev,
+        ).pack(fill="x", padx=8, pady=(8, 2))
+
+        tk.Button(
+            header_frame,
+            text="Forward ⏩",
+            bg="#444444",
+            fg="white",
+            relief="flat",
+            font=("Arial", 11),
+            command=self._next,
+        ).pack(fill="x", padx=8, pady=2)
+
+        # 💰 TRADING CONTROLS (only show when chart is open)
+        if self.visualizer is not None:
+            # Trade buttons
+            tk.Button(
+                header_frame,
+                text="Buy",
+                bg="#0b8a00",
+                fg="white",
+                font=("Arial", 12, "bold"),
+                command=self._buy,
+            ).pack(fill="x", padx=8, pady=(10, 2))
+
+            tk.Button(
+                header_frame,
+                text="Sell",
+                bg="#a80000",
+                fg="white",
+                font=("Arial", 12, "bold"),
+                command=self._sell,
+            ).pack(fill="x", padx=8, pady=2)
+
+            # Account info box
+            sim_box = tk.Frame(header_frame, bg="#1f1f1f", bd=1, relief="solid")
+            sim_box.pack(fill="x", padx=8, pady=10)
+
+            self.lbl_cash = tk.Label(
+                sim_box,
+                text=f"Cash: ${self.cash:.2f}",
+                fg="white",
+                bg="#1f1f1f",
+                font=("Arial", 10),
+            )
+            self.lbl_cash.pack(anchor="w", padx=10, pady=2)
+
+            self.lbl_pos = tk.Label(
+                sim_box,
+                text=f"Position: {self.position_qty}",
+                fg="white",
+                bg="#1f1f1f",
+                font=("Arial", 10),
+            )
+            self.lbl_pos.pack(anchor="w", padx=10, pady=2)
+
+            price = self.visualizer.get_current_price() or 0.0
+            equity = self.cash + (self.position_qty * price)
+            self.lbl_equity = tk.Label(
+                sim_box,
+                text=f"Equity: ${equity:.2f}",
+                fg="white",
+                bg="#1f1f1f",
+                font=("Arial", 10),
+            )
+            self.lbl_equity.pack(anchor="w", padx=10, pady=2)
+
+            # Quantity input
+            qty_frame = tk.Frame(sim_box, bg="#1f1f1f")
+            qty_frame.pack(fill="x", padx=10, pady=(5, 10))
+
+            tk.Label(
+                qty_frame,
+                text="Qty:",
+                fg="white",
+                bg="#1f1f1f",
+                font=("Arial", 10)
+            ).pack(side="left")
+
+            self.qty_entry = tk.Entry(qty_frame, width=8)
+            self.qty_entry.insert(0, "10")
+            self.qty_entry.pack(side="left", padx=5)
+
+            # Resolution controls
+            tk.Label(
+                header_frame,
+                text="Resolution",
+                bg="#1c1c1c",
+                fg="white",
+                font=("Arial", 10, "bold"),
+            ).pack(pady=(10, 5))
+
+            res_frame = tk.Frame(header_frame, bg="#1c1c1c")
+            res_frame.pack(fill="x", padx=8)
+
+            tk.Button(
+                res_frame,
+                text="1 Min",
+                bg="#555555",
+                fg="white",
+                relief="flat",
+                command=lambda: self._set_resolution("1min"),
+            ).pack(side="left", expand=True, fill="x", padx=2)
+
+            tk.Button(
+                res_frame,
+                text="5 Min",
+                bg="#555555",
+                fg="white",
+                relief="flat",
+                command=lambda: self._set_resolution("5min"),
+            ).pack(side="right", expand=True, fill="x", padx=2)
+
+        # Scrollable symbol list
+        canvas = tk.Canvas(self.sidebar_frame, bg="#1c1c1c", highlightthickness=0)
+        scrollbar = tk.Scrollbar(self.sidebar_frame, orient="vertical", command=canvas.yview)
+        scrollable_frame = tk.Frame(canvas, bg="#1c1c1c")
+
+        scrollable_frame.bind(
+            "<Configure>",
+            lambda e: canvas.configure(scrollregion=canvas.bbox("all"))
+        )
+
+        canvas.create_window((0, 0), window=scrollable_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        # ✅ Sort by gain (descending) before displaying
+        sorted_symbols = sorted(
+            self.symbol_gains.items(),
+            key=lambda x: x[1],
+            reverse=True
+        )
+
+        for symbol, gain in sorted_symbols:
+            bg_color = "#0b5394" if symbol == self.current_symbol else "#2b2b2b"
+            tk.Button(
+                scrollable_frame,
+                text=f"{symbol}  {gain:+.2f}%",
+                bg=bg_color,
+                fg="white",
+                relief="flat",
+                font=("Arial", 11),
+                anchor="w",
+                command=lambda s=symbol: self._on_symbol_clicked(s),
+            ).pack(fill="x", padx=8, pady=2)
+
+    def _set_resolution(self, res: str):
+        """
+        Change resolution and apply to current visualizer.
+
+        🔧 Resolution persists across symbol changes.
+        """
+        if res not in ("1min", "5min"):
+            return
+
+        # Store resolution globally
+        self.current_resolution = res
+
+        if self.visualizer is not None:
+            self.visualizer.set_resolution(res)
+            self.current_time = self.visualizer.current_time
+
+            # Recompute gains after resolution change
+            self._compute_baseline_prices()
+            self._recalculate_gains()
+            self._render_sidebar()
+            self._update_chart_lines()
+
+    # ------------------------------------------------------------------
+    # Symbol click → chart
+    # ------------------------------------------------------------------
+    def _on_symbol_clicked(self, selected_symbol):
+        self.current_symbol = selected_symbol
+
+        full_df = self.stock_cache.get(selected_symbol)
+        if full_df is None or full_df.empty:
+            return
+
+        selected_date_obj = pd.to_datetime(self.selected_date).date()
+        day_df = full_df[full_df["timestamp"].dt.date == selected_date_obj].copy()
+        if day_df.empty:
+            return
+
+        day_df = day_df.sort_values("timestamp").reset_index(drop=True)
+
+        self._clear_frame(self.main_frame)
+
+        tk.Label(
+            self.main_frame,
+            text=f"{selected_symbol} - {self.selected_date}",
+            bg="#1c1c1c",
+            fg="white",
+            font=("Arial", 14, "bold"),
+        ).pack(pady=5)
+
+        # 🔧 Pass current resolution when creating visualizer
+        self.visualizer = StockVisualizerAndSim(
+            parent_frame=self.main_frame,
+            stock_df=day_df,
+            start_time=self.current_time,
+        )
+
+        # 🔧 Apply stored resolution immediately
+        self.visualizer.resolution = self.current_resolution
+
+        self.visualizer.render()
+
+        # ✅ Sync time to chart (chart may clamp to first candle)
+        self.current_time = self.visualizer.current_time
+
+        # Recompute baseline and gains after chart is loaded
+        self._compute_baseline_prices()
+        self._recalculate_gains()
+        self._render_sidebar()
+
+        # ✅ Update trade lines for the new symbol
+        self._update_chart_lines()
+
+    # ------------------------------------------------------------------
+    # 💰 TRADING LOGIC (from PracticeStrategySim)
+    # ------------------------------------------------------------------
+    def _buy(self):
+        """Execute buy order (IDENTICAL to PracticeStrategySim)"""
+        # Get current market price from the visualizer (source of truth)
+        price = self.visualizer.get_current_price()
+        if price is None:
+            return
+
+        # Read user-defined order quantity
+        try:
+            qty = int(self.qty_entry.get())
+        except ValueError:
+            return
+
+        if qty <= 0:
+            return
+
+        # Ensure sufficient cash for the purchase
+        cost = price * qty
+        if cost > self.cash:
+            return
+
+        # Collect buy metadata (setup, trigger, notes, etc.)
+        meta = self.trade_manager.popup_buy_metadata(symbol=self.current_symbol)
+        if not meta.get("confirmed"):
+            return
+
+        # ------------------------------
+        # EXECUTION (POSITION UPDATE)
+        # ------------------------------
+        # Deduct cash for this fill
+        self.cash -= cost
+
+        # Recalculate weighted average entry price
+        # (handles scaling in correctly)
+        total_cost = (self.avg_entry_price or 0) * self.position_qty
+        total_cost += price * qty
+        self.position_qty += qty
+        self.avg_entry_price = total_cost / self.position_qty
+
+        # Set trade start time on first entry only
+        if self.entry_time is None:
+            self.entry_time = self.current_time
+            self.trade_symbol = self.current_symbol
+
+        # ------------------------------
+        # RECORD ENTRY LEG (PARTIAL FILL)
+        # ------------------------------
+        # Store this execution as one leg of the trade
+        self.entry_legs.append({
+            "time": self.current_time,
+            "price": price,
+            "qty": qty,
+            "meta": meta,
+        })
+
+        # ✅ CORRECT: Track open legs for chart lines
+        self.open_trade_legs.setdefault(self.current_symbol, []).append({
+            "price": price,
+            "qty": qty,
+            "time": self.current_time,
+            "meta": meta,
+        })
+
+        # Update sidebar labels (cash, position, equity, time)
+        self._refresh_trade_ui()
+
+        # ✅ Update chart lines after buy
+        self._update_chart_lines()
+
+    def _sell(self):
+        """Execute sell order with FIFO partial fill logic"""
+        # No position → nothing to sell
+        if self.position_qty <= 0:
+            return
+
+        # Prevent selling a different symbol's position
+        if self.trade_symbol != self.current_symbol:
+            return
+
+        # Get current market price from the visualizer
+        price = self.visualizer.get_current_price()
+        if price is None:
+            return
+
+        # Read user-defined sell quantity
+        # Must not exceed current position size
+        try:
+            qty = int(self.qty_entry.get())
+        except ValueError:
+            return
+
+        if qty <= 0 or qty > self.position_qty:
+            return
+
+        # Collect sell metadata (reason, emotion, notes, etc.)
+        meta = self.trade_manager.popup_sell_metadata(
+            symbol=self.current_symbol,
+            qty=qty,
+            buy_price=self.avg_entry_price,
+            current_price=price,
+        )
+
+        if not meta.get("confirmed"):
+            return
+
+        # ------------------------------
+        # EXECUTION (POSITION REDUCTION)
+        # ------------------------------
+        # Credit cash from this partial exit
+        proceeds = price * qty
+        self.cash += proceeds
+        self.position_qty -= qty
+
+        # ------------------------------
+        # REDUCE OPEN LEGS FIFO
+        # ------------------------------
+        remaining = qty
+        legs = self.open_trade_legs.get(self.current_symbol, [])
+
+        while remaining > 0 and legs:
+            leg = legs[0]
+            if leg["qty"] <= remaining:
+                # Fully close this leg
+                remaining -= leg["qty"]
+                legs.pop(0)
+            else:
+                # Partially reduce this leg
+                leg["qty"] -= remaining
+                remaining = 0
+
+        # ------------------------------
+        # RECORD EXIT LEG (PARTIAL FILL)
+        # ------------------------------
+        # Store this execution as one leg of the trade
+        self.exit_legs.append({
+            "time": self.current_time,
+            "price": price,
+            "qty": qty,
+            "meta": meta,
+        })
+
+        # ------------------------------
+        # FULL EXIT → FINALIZE TRADE
+        # ------------------------------
+        # When position reaches zero, the trade is complete
+        if self.position_qty == 0:
+            self._finalize_trade()
+
+        # Refresh sidebar labels (cash, position, equity, time)
+        self._refresh_trade_ui()
+
+        # ✅ Update chart lines after sell
+        self._update_chart_lines()
+
+    def _finalize_trade(self):
+        """Save completed trade to journal (IDENTICAL to PracticeStrategySim)"""
+        trade_record = {
+            "symbol": self.trade_symbol,
+            "entry_time": self.entry_time,
+            "exit_time": self.current_time,
+            "avg_entry_price": self.avg_entry_price,
+            "entry_legs": self.entry_legs,
+            "exit_legs": self.exit_legs,
+        }
+
+        # Delegate final formatting + saving
+        self.trade_manager.save_partial_trade(trade_record)
+
+        # Reset trade state
+        self.entry_legs = []
+        self.exit_legs = []
+        self.position_qty = 0
+        self.avg_entry_price = None
+        self.entry_time = None
+        self.trade_symbol = None
+
+        # ✅ Clear open legs for this symbol
+        if self.current_symbol in self.open_trade_legs:
+            del self.open_trade_legs[self.current_symbol]
+
+        # ✅ Clear chart lines
+        self._update_chart_lines()
+
+    def _refresh_trade_ui(self):
+        """Update account info labels after trades or time changes"""
+        if not hasattr(self, "lbl_cash"):
+            return
+
+        price = self.visualizer.get_current_price() or 0.0
+        equity = self.cash + (self.position_qty * price)
+
+        self.lbl_cash.config(text=f"Cash: ${self.cash:.2f}")
+        self.lbl_pos.config(text=f"Position: {self.position_qty}")
+        self.lbl_equity.config(text=f"Equity: ${equity:.2f}")
+
+    def _update_chart_lines(self):
+        """
+        Update chart trade lines to reflect current open position.
+
+        ✅ CORRECT ARCHITECTURE:
+        - BacktestingVisualizerSim owns trade state
+        - StockVisualizerAndSim only draws what it's told
+        - Lines always match actual exposure
+        """
+        if self.visualizer is None:
+            return
+
+        # Get all open leg prices for current symbol
+        legs = self.open_trade_legs.get(self.current_symbol, [])
+        line_prices = [leg["price"] for leg in legs]
+
+        # Tell visualizer to draw these lines
+        self.visualizer.set_trade_lines(line_prices)

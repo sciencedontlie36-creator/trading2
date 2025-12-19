@@ -1,0 +1,553 @@
+# PracticeStrategySim.py
+import json
+import random
+import tkinter as tk
+from datetime import datetime, timedelta
+from tkinter import ttk
+import pandas as pd
+
+from StockVisualizerAndSim import StockVisualizerAndSim
+from TradeManagerAndJournaling import TradeManager
+import file_manager
+
+
+class PracticeStrategySim:
+    """
+    MAIN and ONLY practice simulation workflow.
+
+    Responsibilities:
+    - Strategy selection
+    - Scenario randomization
+    - Trade state (cash, qty, entry/exit)
+    - Delegates:
+        • Charting → StockVisualizerAndSim
+        • Metadata → TradeManager
+        • Logging → Backtesting
+    """
+
+    # --------------------------------------------------
+    # INIT
+    # --------------------------------------------------
+    def __init__(self, parent_frame, sidebar_frame, backtesting):
+        self.parent = parent_frame
+        self.sidebar = sidebar_frame
+        self.backtesting = backtesting
+
+        self.file_manager = file_manager.FileManager()
+        self.strategies_df = self.file_manager.load_labeled_strategies()
+
+        # Trade state
+        self.cash = 1000.0
+        self.position_qty = 0
+        self.entry_price = None
+        self.entry_time = None
+        # Partial trade tracking
+        self.entry_legs = []  # list of dicts
+        self.exit_legs = []  # list of dicts
+        self.avg_entry_price = None
+
+        self.current_time = None
+        self.symbol = None
+        self.visualizer = None
+
+        self.trade_manager = TradeManager(self.parent)
+
+        self._launch_start_ui()
+
+    # --------------------------------------------------
+    # UI HELPERS
+    # --------------------------------------------------
+    def _clear(self):
+        for w in self.parent.winfo_children():
+            w.destroy()
+        for w in self.sidebar.winfo_children():
+            w.destroy()
+
+    # --------------------------------------------------
+    # START UI
+    # --------------------------------------------------
+    def _launch_start_ui(self):
+        self._clear()
+
+        tk.Label(
+            self.parent,
+            text="Practice Labeled Strategies",
+            bg="#1e1e1e",
+            fg="white",
+            font=("Arial", 16, "bold"),
+        ).pack(pady=10)
+
+        if self.strategies_df is None or self.strategies_df.empty:
+            tk.Label(
+                self.parent,
+                text="No labeled strategies found.",
+                fg="white",
+                bg="#1e1e1e",
+            ).pack(pady=20)
+            return
+
+        # Sidebar
+        tk.Button(
+            self.sidebar,
+            text="⬅ Back",
+            command=self.backtesting,
+            bg="#333333",
+            fg="white",
+            font=("Arial", 12),
+            relief="flat",
+        ).pack(fill="x", padx=10, pady=5)
+
+        tk.Button(
+            self.sidebar,
+            text="🎲 Random Strategy",
+            command=self._start_random_strategy,
+            bg="#444444",
+            fg="white",
+            font=("Arial", 12),
+            relief="flat",
+        ).pack(fill="x", padx=10, pady=5)
+
+        # Strategy table
+        cols = ["StrategyID", "Symbol", "Strategy", "TradeDate"]
+        frame = tk.Frame(self.parent, bg="#1e1e1e")
+        frame.pack(fill="both", expand=True, padx=10, pady=10)
+
+        tree = ttk.Treeview(frame, columns=cols, show="headings", height=20)
+        for c in cols:
+            tree.heading(c, text=c)
+            tree.column(c, width=150, anchor="center")
+        tree.pack(side="left", fill="both", expand=True)
+
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+
+        for _, row in self.strategies_df.iterrows():
+            tree.insert(
+                "",
+                "end",
+                values=[
+                    row["StrategyID"],
+                    row["Symbol"],
+                    row["Strategy"],
+                    row["TradeDate"],
+                ],
+            )
+
+        def on_double_click(_):
+            item = tree.selection()
+            if not item:
+                return
+            sid = int(tree.item(item[0], "values")[0])
+            self._start_from_strategy_id(sid)
+
+        tree.bind("<Double-1>", on_double_click)
+
+    # --------------------------------------------------
+    # STRATEGY START
+    # --------------------------------------------------
+    def _start_random_strategy(self):
+        self.selected_strat_row = self.strategies_df.sample(1).iloc[0]
+        self._start_from_row()
+
+    def _start_from_strategy_id(self, sid):
+        self.selected_strat_row = self.strategies_df[self.strategies_df["StrategyID"] == sid].iloc[0]
+        if self.selected_strat_row.empty:
+            return
+        self._start_from_row()
+
+    def _start_from_row(self):
+        self.symbol = self.selected_strat_row["Symbol"]
+        trade_date = self.selected_strat_row["TradeDate"]
+
+        entries = json.loads(self.selected_strat_row["EntriesJSON"])
+        entry = entries[0]
+
+        entry_time_str = entry["time"]
+        if len(entry_time_str) == 5:
+            entry_time_str += ":00"
+
+        entry_dt = datetime.strptime(
+            f"{trade_date} {entry_time_str}",
+            "%Y-%m-%d %H:%M:%S"
+        )
+
+        df = self.file_manager.get_stock(self.symbol)
+        df = self.file_manager.filter_stock_date(df, trade_date)
+
+        df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+        df["timestamp"] = df["timestamp"].dt.tz_localize(None)
+
+        minutes_before = random.randint(5, 30)
+        self.current_time = entry_dt - timedelta(minutes=minutes_before)
+
+        self._launch_sim_ui(df)
+
+    # --------------------------------------------------
+    # SIM UI
+    # --------------------------------------------------
+    def _launch_sim_ui(self, df_day):
+        """
+        Build the Practice Strategy Simulation UI.
+
+        Responsibilities of this method:
+        - Clear previous screens
+        - Build sidebar controls (navigation, trade buttons, info box)
+        - Instantiate the visualizer (chart + time engine)
+        - Wire navigation and resolution controls
+        """
+
+        # --------------------------------------------------
+        # CLEAR PREVIOUS UI
+        # --------------------------------------------------
+        # Remove all widgets from both main panel and sidebar
+        self._clear()
+
+        # --------------------------------------------------
+        # SIDEBAR: BACK BUTTON
+        # --------------------------------------------------
+        # Returns user to the practice strategy selection screen
+        tk.Button(
+            self.sidebar,
+            text="⬅ Back to Practice",
+            command=self._launch_start_ui,
+            bg="#333333",
+            fg="white",
+            font=("Arial", 12),
+            relief="flat",
+        ).pack(fill="x", padx=10, pady=5)
+
+        # --------------------------------------------------
+        # SIDEBAR: CURRENT TIME LABEL
+        # --------------------------------------------------
+        # Displays the current simulation time.
+        # IMPORTANT:
+        # - This label is UPDATED dynamically as candles advance.
+        # - It reflects visualizer.current_time (source of truth).
+        self.time_label = tk.Label(
+            self.sidebar,
+            text=f"Time: {self.current_time.strftime('%H:%M:%S')}",
+            bg="#121212",
+            fg="white",
+            font=("Arial", 12),
+        )
+        self.time_label.pack(anchor="w", padx=15, pady=10)
+
+        # --------------------------------------------------
+        # SIDEBAR: TRADE ACTION BUTTONS
+        # --------------------------------------------------
+        # These buttons trigger buy/sell logic in PracticeStrategySim.
+        # The visualizer NEVER handles trade execution.
+        tk.Button(
+            self.sidebar,
+            text="Buy",
+            bg="#0b8a00",
+            fg="white",
+            font=("Arial", 12, "bold"),
+            command=self._buy,
+        ).pack(fill="x", padx=10, pady=5)
+
+        tk.Button(
+            self.sidebar,
+            text="Sell",
+            bg="#a80000",
+            fg="white",
+            font=("Arial", 12, "bold"),
+            command=self._sell,
+        ).pack(fill="x", padx=10, pady=5)
+
+        # --------------------------------------------------
+        # SIDEBAR: SECTION HEADER — RESOLUTION / INFO
+        # --------------------------------------------------
+        # Visual grouping label (purely UI)
+        tk.Label(
+            self.sidebar,
+            text="Resolution",
+            bg="#121212",
+            fg="white",
+            font=("Arial", 11, "bold"),
+        ).pack(anchor="w", padx=15, pady=(15, 5))
+
+        # --------------------------------------------------
+        # SIDEBAR: SIMULATION INFO BOX (MarketSim-style)
+        # --------------------------------------------------
+        # Displays live simulation state:
+        # - Cash balance
+        # - Current position
+        # - Account equity (cash + open position value)
+        sim_box = tk.Frame(self.sidebar, bg="#1f1f1f", bd=1, relief="solid")
+        sim_box.pack(fill="x", padx=10, pady=10)
+
+        # Cash label (updated after every trade and candle)
+        self.lbl_cash = tk.Label(
+            sim_box,
+            text="Cash: $1000.00",
+            fg="white",
+            bg="#1f1f1f"
+        )
+        self.lbl_cash.pack(anchor="w", padx=10)
+
+        # Position size label
+        self.lbl_pos = tk.Label(
+            sim_box,
+            text="Position: 0 sh",
+            fg="white",
+            bg="#1f1f1f"
+        )
+        self.lbl_pos.pack(anchor="w", padx=10)
+
+        # Equity label (cash + position * current price)
+        self.lbl_equity = tk.Label(
+            sim_box,
+            text="Equity: $1000.00",
+            fg="white",
+            bg="#1f1f1f"
+        )
+        self.lbl_equity.pack(anchor="w", padx=10)
+
+        # --------------------------------------------------
+        # SIDEBAR: POSITION SIZE INPUT
+        # --------------------------------------------------
+        # User-defined quantity for Buy/Sell actions
+        qty_frame = tk.Frame(sim_box, bg="#1f1f1f")
+        qty_frame.pack(fill="x", padx=10, pady=(5, 10))
+
+        tk.Label(
+            qty_frame,
+            text="Qty:",
+            fg="white",
+            bg="#1f1f1f",
+            font=("Arial", 11)
+        ).pack(side="left")
+
+        self.qty_entry = tk.Entry(qty_frame, width=8)
+        self.qty_entry.insert(0, "10")  # sensible default
+        self.qty_entry.pack(side="left", padx=5)
+
+        # --------------------------------------------------
+        # SIDEBAR: RESOLUTION CONTROLS
+        # --------------------------------------------------
+        # These buttons switch chart resolution only.
+        # Time cursor and trade state remain untouched.
+        res_frame = tk.Frame(self.sidebar, bg="#121212")
+        res_frame.pack(fill="x", padx=10)
+
+        tk.Button(
+            res_frame,
+            text="1 Min",
+            command=lambda: self.visualizer.set_resolution("1min"),
+        ).pack(side="left", expand=True, fill="x", padx=2)
+
+        tk.Button(
+            res_frame,
+            text="5 Min",
+            command=lambda: self.visualizer.set_resolution("5min"),
+        ).pack(side="right", expand=True, fill="x", padx=2)
+
+        # --------------------------------------------------
+        # Strategy name
+        # --------------------------------------------------
+        tk.Label(
+            self.parent,
+            text=f"{self.selected_strat_row["Symbol"]} / {self.selected_strat_row["Strategy"]}",
+            bg="#1e1e1e",
+            fg="white",
+            font=("Arial", 16, "bold")
+
+        ).pack(pady=10)
+
+        # --------------------------------------------------
+        # MAIN PANEL: STOCK VISUALIZER (CHART + TIME ENGINE)
+        # --------------------------------------------------
+        # The visualizer is responsible for:
+        # - candle slicing
+        # - indicator calculations
+        # - rendering
+        # - advancing simulation time
+        self.visualizer = StockVisualizerAndSim(
+            parent_frame=self.parent,
+            stock_df=df_day,
+            start_time=self.current_time,
+        )
+
+        # Initial render of the chart
+        self.visualizer.render()
+
+        # --------------------------------------------------
+        # SIDEBAR: CANDLE NAVIGATION CONTROLS
+        # --------------------------------------------------
+        # These buttons move the simulation forward/backward in time.
+        # They do NOT manipulate time directly — they delegate to the visualizer.
+        nav = tk.Frame(self.sidebar, bg="#121212")
+        nav.pack(fill="x", padx=10, pady=10)
+
+        tk.Button(
+            nav,
+            text="⬅ Previous",
+            command=self._prev
+        ).pack(side="left")
+
+        tk.Button(
+            nav,
+            text="➡ Next",
+            command=self._next
+        ).pack(side="right")
+
+    # --------------------------------------------------
+    # NAVIGATION
+    # --------------------------------------------------
+    def _next(self):
+        self.visualizer.next_candle()
+        self._refresh_ui()
+
+    def _prev(self):
+        self.visualizer.prev_candle()
+        self._refresh_ui()
+
+    def _refresh_ui(self):
+        # Sync time
+        self.current_time = self.visualizer.current_time
+        self.time_label.config(
+            text=f"Time: {self.current_time.strftime('%H:%M:%S')}"
+        )
+
+        # Sync price-based labels
+        price = self.visualizer.get_current_price() or 0.0
+        equity = self.cash + (self.position_qty * price)
+
+        if hasattr(self, "lbl_cash"):
+            self.lbl_cash.config(text=f"Cash: ${self.cash:.2f}")
+            self.lbl_pos.config(text=f"Position: {self.position_qty}")
+            self.lbl_equity.config(text=f"Equity: ${equity:.2f}")
+
+    # --------------------------------------------------
+    # TRADING
+    # --------------------------------------------------
+    def _buy(self):
+        # Get current market price from the visualizer (source of truth)
+        price = self.visualizer.get_current_price()
+        if price is None:
+            return
+
+        # Read user-defined order quantity
+        qty = int(self.qty_entry.get())
+        if qty <= 0:
+            return
+
+        # Ensure sufficient cash for the purchase
+        cost = price * qty
+        if cost > self.cash:
+            return
+
+        # Collect buy metadata (setup, trigger, notes, etc.)
+        meta = self.trade_manager.popup_buy_metadata(symbol=self.symbol)
+        if not meta.get("confirmed"):
+            return
+
+        # ------------------------------
+        # EXECUTION (POSITION UPDATE)
+        # ------------------------------
+        # Deduct cash for this fill
+        self.cash -= cost
+
+        # Recalculate weighted average entry price
+        # (handles scaling in correctly)
+        total_cost = (self.avg_entry_price or 0) * self.position_qty
+        total_cost += price * qty
+        self.position_qty += qty
+        self.avg_entry_price = total_cost / self.position_qty
+
+        # Set trade start time on first entry only
+        if self.entry_time is None:
+            self.entry_time = self.current_time
+
+        # ------------------------------
+        # RECORD ENTRY LEG (PARTIAL FILL)
+        # ------------------------------
+        # Store this execution as one leg of the trade
+        self.entry_legs.append({
+            "time": self.current_time,
+            "price": price,
+            "qty": qty,
+            "meta": meta,
+        })
+
+        # Update sidebar labels (cash, position, equity, time)
+        self._refresh_ui()
+
+    def _sell(self):
+        # No position → nothing to sell
+        if self.position_qty <= 0:
+            return
+
+        # Get current market price from the visualizer
+        price = self.visualizer.get_current_price()
+        if price is None:
+            return
+
+        # Read user-defined sell quantity
+        # Must not exceed current position size
+        qty = int(self.qty_entry.get())
+        if qty <= 0 or qty > self.position_qty:
+            return
+
+        # Collect sell metadata (reason, emotion, notes, etc.)
+        meta = self.trade_manager.popup_sell_metadata(
+            symbol=self.symbol,
+            qty=qty,
+            buy_price=self.avg_entry_price,
+            current_price=price,
+        )
+
+        if not meta.get("confirmed"):
+            return
+
+        # ------------------------------
+        # EXECUTION (POSITION REDUCTION)
+        # ------------------------------
+        # Credit cash from this partial exit
+        proceeds = price * qty
+        self.cash += proceeds
+        self.position_qty -= qty
+
+        # ------------------------------
+        # RECORD EXIT LEG (PARTIAL FILL)
+        # ------------------------------
+        # Store this execution as one leg of the trade
+        self.exit_legs.append({
+            "time": self.current_time,
+            "price": price,
+            "qty": qty,
+            "meta": meta,
+        })
+
+        # ------------------------------
+        # FULL EXIT → FINALIZE TRADE
+        # ------------------------------
+        # When position reaches zero, the trade is complete
+        if self.position_qty == 0:
+            self._finalize_trade()
+
+        # Refresh sidebar labels (cash, position, equity, time)
+        self._refresh_ui()
+
+    def _finalize_trade(self):
+        trade_record = {
+            "symbol": self.symbol,
+            "entry_time": self.entry_time,
+            "exit_time": self.current_time,
+            "avg_entry_price": self.avg_entry_price,
+            "entry_legs": self.entry_legs,
+            "exit_legs": self.exit_legs,
+        }
+
+        # Delegate final formatting + saving
+        self.trade_manager.save_partial_trade(trade_record)
+
+        # Reset trade state
+        self.entry_legs = []
+        self.exit_legs = []
+        self.position_qty = 0
+        self.avg_entry_price = None
+        self.entry_time = None
+

@@ -1,0 +1,1747 @@
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolbar2Tk
+import PracticeStrategySim
+import TradeManagerAndJournaling
+import file_manager
+from datetime import datetime, timedelta
+import tkinter as tk
+from tkinter import ttk
+import uuid
+import pandas as pd
+import mplfinance as mpf
+import json
+from BacktestingVisualizerSim import BacktestingVisualizerSim
+
+
+class Backtesting:
+    def __init__(self, sidebar_frame, main_content_frame, restore_main_menu_callback):
+        # UI frames
+        self.sidebar_main_frame = sidebar_frame
+        self.main_content_frame = main_content_frame
+        self.restore_main_menu_callback = restore_main_menu_callback
+        self.market_sim = None
+        # File manager
+        self.file_manager = file_manager.FileManager()
+
+        # Universal trade log (loaded once; updated on each completed trade)
+        self.trade_log_df = self.file_manager.load_trade_log()
+
+        # Session-level meta for logging
+        self.current_mode = "simulation"  # "simulation" / "practice" / "random_picker"
+        self.current_setup = None         # e.g., "VWAP Reclaim"
+        self.current_news_type = None     # e.g., "PR" / "Earnings"
+        self.current_valid_setup = None
+        self.current_execution_grade = None
+        self.current_mistake_type = None
+        self.current_notes = ""
+
+        # Per-symbol entry tracking (for logging)
+        self.entry_times = {}    # symbol -> datetime (entry time in sim)
+        self.entry_prices = {}   # symbol -> float (entry price used for logging)
+
+        # Cached chart/market state (used in market simulation)
+        self.stock_cache = {}
+        self.processed_cache = {}
+
+        self.chart_fig = None
+        self.chart_canvas = None
+        self.chart_toolbar = None
+        self.ax_main = None
+        self.ax_macd = None
+        self.ax_vol = None
+        self.current_axes = None
+        self.prev_xlim = None
+        self.prev_ylim = None
+
+        self.chart_resolution = "1min"  # default
+        self._just_changed_resolution = False
+
+        self.selected_symbol = None
+        self.selected_date = None
+        self.selected_market = None
+        self.current_time = None
+
+        self.filtered_market_gainers_list_df = None
+        self.symbol_buttons = {}
+
+        # Trading sim state (for market simulation)
+        self.sim_starting_balance = 1000.0
+        self.sim_cash = self.sim_starting_balance
+        self.sim_positions = {}          # symbol -> share qty
+        self.sim_last_buy_prices = {}    # symbol -> last buy price
+        self.sim_trade_history = []      # raw actions (BUY/SELL)
+
+        # Reference to practice-sim GUI (strategy practice)
+        self.sim_gui = None
+
+        # metadata fields for trade journaling
+        self.current_setup = None
+        self.current_valid_setup = None
+        self.current_exit_reason = ""
+        self.current_mistake_tags = []
+        self.current_notes = ""
+        self.current_sell_notes = ""
+        self.current_emotions = ""
+        self.current_news_type = None
+        # strategy metadata
+        self.current_strategy_id = None
+
+    # ------------------------------------------------------------------
+    # GENERAL UI HELPERS
+    # ------------------------------------------------------------------
+    def _clear_main_content(self):
+        for widget in self.main_content_frame.winfo_children():
+            widget.destroy()
+
+    def _clear_sidebar(self):
+        for widget in self.sidebar_main_frame.winfo_children():
+            widget.destroy()
+
+    def _clear_frame(self, frame):
+        for widget in frame.winfo_children():
+            widget.destroy()
+
+    def back_to_main_menu(self):
+        self.restore_main_menu_callback()
+
+    def _cfg(self):
+        """Shortcut to load unified dropdown config from FileManager."""
+        return self.file_manager.get_journal_config()
+
+    def _show_detailed_comparison(self, trade_row):
+        """
+        Opens a detailed popup comparing:
+         - entry price / exit price
+         - ideal vs actual triggers, context
+         - timing, quality
+         - weighted skill score
+        Only works for practice trades.
+        """
+
+        import json
+
+        sid = trade_row.get("practice_strategy_id")
+        if not sid:
+            return  # only practice trades allowed
+
+        # Load strategy journal
+        strategies_df = self.file_manager.load_labeled_strategies()
+        ideal_rows = strategies_df[strategies_df["StrategyID"] == sid]
+        if ideal_rows.empty:
+            return
+
+        ideal = ideal_rows.iloc[0]
+
+        # Parse JSON fields
+        try:
+            entries = json.loads(ideal["EntriesJSON"])
+            exits = json.loads(ideal["ExitsJSON"])
+        except:
+            return
+
+        if not isinstance(entries, list) or not entries:
+            return
+
+        ideal_entry = entries[0]
+        ideal_exit = exits[0] if isinstance(exits, list) and exits else None
+
+        # Build popup window
+        win = tk.Toplevel(self.main_content_frame)
+        win.title("Detailed Strategy Comparison")
+        win.configure(bg="#1c1c1c")
+
+        # Helper for layout
+        def add_row(parent, label, ideal_val, actual_val, score_val):
+            row = tk.Frame(parent, bg="#1c1c1c")
+            row.pack(fill="x", padx=10, pady=4)
+
+            tk.Label(row, text=label, fg="white", bg="#1c1c1c", font=("Arial", 12, "bold"), width=20, anchor="w").pack(side="left")
+            tk.Label(row, text=str(ideal_val), fg="#00b7ff", bg="#1c1c1c", font=("Arial", 12), width=25, anchor="w").pack(side="left")
+            tk.Label(row, text=str(actual_val), fg="white", bg="#1c1c1c", font=("Arial", 12), width=25, anchor="w").pack(side="left")
+            tk.Label(row, text=str(score_val), fg="#00ff6a", bg="#1c1c1c", font=("Arial", 12), width=10, anchor="w").pack(side="left")
+
+        # --- Extract ideal values ---
+        def _to_float(x):
+            try: return float(x)
+            except: return None
+
+        ideal_entry_price = _to_float(ideal_entry.get("price"))
+        ideal_exit_price = _to_float(ideal_exit.get("price")) if ideal_exit else None
+
+        ideal_trigger_set = {x.strip().lower() for x in str(ideal_entry.get("trigger", "")).split(",") if x.strip()}
+        ideal_context_set = {x.strip().lower() for x in str(ideal_entry.get("context", "")).split(",") if x.strip()}
+
+        # --- Extract actual values ---
+        actual_entry_price = _to_float(trade_row.get("entry_price"))
+        actual_exit_price = _to_float(trade_row.get("exit_price"))
+
+        actual_trigger_set = {x.strip().lower() for x in str(trade_row.get("entry_triggers", "")).split(",") if x.strip()}
+        actual_context_set = {x.strip().lower() for x in str(trade_row.get("entry_context", "")).split(",") if x.strip()}
+
+        actual_timing = str(trade_row.get("entry_timing", "")).lower()
+        actual_quality = str(trade_row.get("entry_quality", "")).lower()
+
+        ideal_timing = str(ideal_entry.get("timing", "")).lower()
+        ideal_quality = str(ideal_entry.get("quality", "")).lower()
+
+        # --- Entry Price Score ---
+        if ideal_entry_price and actual_entry_price:
+            entry_err = abs(actual_entry_price - ideal_entry_price) / ideal_entry_price * 100
+            entry_score = max(0, 100 - entry_err)
+        else:
+            entry_err = None
+            entry_score = 0
+
+        # --- Exit Price Score (ideal first exit) ---
+        if ideal_exit_price and actual_exit_price:
+            if ideal_entry_price:
+                exit_err = abs(actual_exit_price - ideal_exit_price) / ideal_entry_price * 100
+            else:
+                exit_err = abs(actual_exit_price - ideal_exit_price) / ideal_exit_price * 100
+
+            exit_score = max(0, 100 - exit_err)
+        else:
+            exit_err = None
+            exit_score = 0
+
+        # --- Trigger Match Score ---
+        if ideal_trigger_set:
+            overlap = len(ideal_trigger_set & actual_trigger_set) / len(ideal_trigger_set)
+            trigger_score = overlap * 100
+        else:
+            trigger_score = 0
+
+        # --- Context Match Score ---
+        if ideal_context_set:
+            overlap = len(ideal_context_set & actual_context_set) / len(ideal_context_set)
+            context_score = overlap * 100
+        else:
+            context_score = 0
+
+        # --- Timing & Quality Score ---
+        timing_score = 100 if actual_timing == ideal_timing and ideal_timing else 0
+        quality_score = 100 if actual_quality == ideal_quality and ideal_quality else 0
+
+        # --- Final Weighted Score ---
+        skill_score = (
+            entry_score * 0.30 +
+            trigger_score * 0.20 +
+            context_score * 0.20 +
+            exit_score * 0.15 +
+            timing_score * 0.10 +
+            quality_score * 0.05
+        )
+
+        # Title
+        tk.Label(win, text="Detailed Comparison", fg="white", bg="#1c1c1c", font=("Arial", 16, "bold")).pack(pady=10)
+
+        # Table container
+        table = tk.Frame(win, bg="#1c1c1c")
+        table.pack(fill="x", padx=10, pady=10)
+
+        # Add rows
+        add_row(table, "Entry Price", ideal_entry_price, actual_entry_price, f"{entry_score:.1f}")
+        add_row(table, "Exit Price", ideal_exit_price, actual_exit_price, f"{exit_score:.1f}")
+        add_row(table, "Trigger Match", ", ".join(ideal_trigger_set), ", ".join(actual_trigger_set), f"{trigger_score:.1f}")
+        add_row(table, "Context Match", ", ".join(ideal_context_set), ", ".join(actual_context_set), f"{context_score:.1f}")
+        add_row(table, "Timing", ideal_timing, actual_timing, f"{timing_score:.1f}")
+        add_row(table, "Quality", ideal_quality, actual_quality, f"{quality_score:.1f}")
+
+        # Final Score
+        tk.Label(
+            win,
+            text=f"Final Skill Score: {skill_score:.1f} / 100",
+            fg="#00ff95",
+            bg="#1c1c1c",
+            font=("Arial", 14, "bold")
+        ).pack(pady=10)
+
+        tk.Button(
+            win,
+            text="Close",
+            command=win.destroy,
+            bg="#444444", fg="white"
+        ).pack(pady=10)
+
+    def open_dashboard(self):
+        """
+        Dashboard = Two clean sections:
+
+        1) Standard Trading Metrics
+        2) Strategy Accuracy Summary (table)
+        """
+
+        df = self.file_manager.load_trade_log()
+        if df is None or df.empty:
+            popup = tk.Toplevel(self.main_content_frame)
+            popup.title("Dashboard")
+            popup.configure(bg="#1c1c1c")
+            tk.Label(popup, text="No trades logged yet.", fg="white", bg="#1c1c1c").pack(padx=20, pady=20)
+            return
+
+        # ---------------------------
+        # Build window + scroll frame
+        # ---------------------------
+        win = tk.Toplevel(self.main_content_frame)
+        win.title("Trading Dashboard")
+        win.configure(bg="#1c1c1c")
+
+        canvas = tk.Canvas(win, bg="#1c1c1c", highlightthickness=0)
+        scrollbar = ttk.Scrollbar(win, orient="vertical", command=canvas.yview)
+        scroll_frame = tk.Frame(canvas, bg="#1c1c1c")
+
+        scroll_frame.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=scroll_frame, anchor="nw")
+        canvas.configure(yscrollcommand=scrollbar.set)
+
+        canvas.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        # -----------------------------------
+        # Helper: add metric display sections
+        # -----------------------------------
+        def add_section(title, rows):
+            f = tk.Frame(scroll_frame, bg="#2a2a2a", bd=2, relief="ridge")
+            f.pack(fill="x", padx=10, pady=10)
+
+            tk.Label(f, text=title, fg="white", bg="#2a2a2a",
+                     font=("Arial", 16, "bold")).pack(anchor="w", padx=10, pady=5)
+
+            for k, v in rows.items():
+                tk.Label(f, text=f"{k}: {v}",
+                         fg="white", bg="#2a2a2a", font=("Arial", 12)).pack(anchor="w", padx=20, pady=2)
+
+        def breakdown(df_local, column, title):
+            if column not in df_local.columns:
+                return
+            g = df_local.groupby(column)["profit_loss"].agg(["count", "mean", "sum"]).reset_index()
+            rows = {str(r[column]): f"Trades={r['count']}, Avg={r['mean']:.2f}, Total={r['sum']:.2f}"
+                    for _, r in g.iterrows()}
+            add_section(title, rows)
+
+        # ================================
+        # SECTION 1 — STANDARD METRICS
+        # ================================
+
+        df["profit_loss"] = pd.to_numeric(df["profit_loss"], errors="coerce").fillna(0)
+
+        total = len(df)
+        wins = (df["profit_loss"] > 0).sum()
+        win_rate = (wins / total * 100) if total else 0
+        avg_pl = df["profit_loss"].mean()
+        total_pl = df["profit_loss"].sum()
+        biggest_win = df["profit_loss"].max()
+        biggest_loss = df["profit_loss"].min()
+
+        add_section("Overall Performance", {
+            "Total Trades": total,
+            "Win Rate": f"{win_rate:.2f}%",
+            "Average P/L": f"{avg_pl:.2f}",
+            "Total Profit": f"{total_pl:.2f}",
+            "Biggest Win": f"{biggest_win:.2f}",
+            "Biggest Loss": f"{biggest_loss:.2f}"
+        })
+
+        breakdown(df, "setup_name", "Performance by Setup")
+        breakdown(df, "market_session", "Performance by Market Session")
+        breakdown(df, "price_category", "Performance by Price Category")
+        breakdown(df, "mode", "Performance by Mode")
+        breakdown(df, "news_type", "Performance by News Type")
+
+        # ================================
+        # SECTION 2 — STRATEGY ACCURACY SUMMARY
+        # ================================
+        tk.Label(
+            scroll_frame,
+            text="Strategy Accuracy Summary",
+            fg="white",
+            bg="#1c1c1c",
+            font=("Arial", 16, "bold")
+        ).pack(anchor="w", padx=10, pady=10)
+
+        # practice trades only
+        practice = df[df["practice_strategy_id"].notna() & (df["practice_strategy_id"] != "")]
+        if practice.empty:
+            tk.Label(
+                scroll_frame,
+                text="No practice trades found.",
+                fg="white",
+                bg="#1c1c1c",
+                font=("Arial", 12)
+            ).pack(anchor="w", padx=10)
+            return
+
+        strategies_df = self.file_manager.load_labeled_strategies()
+
+        # aggregate per strategy
+        summary = {}
+
+        def to_float(x):
+            try:
+                return float(x)
+            except:
+                return None
+
+        def pct_acc(actual, ideal):
+            if actual is None or ideal is None or ideal == 0:
+                return None
+            err = abs(actual - ideal) / ideal
+            return max(0, 1 - err) * 100
+
+        def set_match(actual_str, ideal_str):
+            ideal = {v.strip().lower() for v in str(ideal_str).split(",") if v.strip()}
+            actual = {v.strip().lower() for v in str(actual_str).split(",") if v.strip()}
+            if not ideal:
+                return None
+            overlap = len(ideal & actual) / len(ideal)
+            return overlap * 100
+
+        for _, t in practice.iterrows():
+            sid = t["practice_strategy_id"]
+            ideal_rows = strategies_df[strategies_df["StrategyID"] == sid]
+            if ideal_rows.empty: continue
+
+            ideal = ideal_rows.iloc[0]
+
+            # parse strategy entry/exit JSON
+            try:
+                entry = json.loads(ideal["EntriesJSON"])[0]
+                exit_ideal = json.loads(ideal["ExitsJSON"])[0]
+            except:
+                continue
+
+            strat_name = ideal.get("Strategy", sid)
+
+            # --- ENTRY ACCURACY
+            entry_acc = pct_acc(
+                to_float(t.get("entry_price")),
+                to_float(entry.get("price"))
+            )
+
+            # --- EXIT ACCURACY
+            exit_acc = pct_acc(
+                to_float(t.get("exit_price")),
+                to_float(exit_ideal.get("price"))
+            )
+
+            # --- TRIGGER MATCH
+            trig_acc = set_match(t.get("entry_triggers"), entry.get("trigger"))
+
+            # --- CONTEXT MATCH
+            ctx_acc = set_match(t.get("entry_context"), entry.get("context"))
+
+            # --- SKILL SCORE (weighted)
+            score = (
+                    (entry_acc or 0) * 0.30 +
+                    (trig_acc or 0) * 0.20 +
+                    (ctx_acc or 0) * 0.20 +
+                    (exit_acc or 0) * 0.15 +
+                    (100 if t.get("entry_timing", "").lower() == entry.get("timing", "").lower() else 0) * 0.10 +
+                    (100 if t.get("entry_quality", "").lower() == entry.get("quality", "").lower() else 0) * 0.05
+            )
+
+            summary.setdefault(strat_name, {
+                "Trades": 0,
+                "Entry": [],
+                "Exit": [],
+                "Trig": [],
+                "Ctx": [],
+                "Skill": []
+            })
+
+            summary[strat_name]["Trades"] += 1
+            summary[strat_name]["Entry"].append(entry_acc)
+            summary[strat_name]["Exit"].append(exit_acc)
+            summary[strat_name]["Trig"].append(trig_acc)
+            summary[strat_name]["Ctx"].append(ctx_acc)
+            summary[strat_name]["Skill"].append(score)
+
+        # ---------------------------------------
+        # STRATEGY TABLE
+        # ---------------------------------------
+        table_frame = tk.Frame(scroll_frame, bg="#1c1c1c")
+        table_frame.pack(fill="x", padx=10, pady=10)
+
+        cols = ["Strategy", "Trades", "EntryAcc", "ExitAcc", "TriggerAcc", "ContextAcc", "Skill"]
+        tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=6)
+        tree.pack(side="left", fill="both", expand=True)
+
+        for c in cols:
+            tree.heading(c, text=c)
+            tree.column(c, width=130, anchor="center")
+
+        scrollbar2 = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scrollbar2.set)
+        scrollbar2.pack(side="right", fill="y")
+
+        # helper to format %
+        fmt = lambda x: f"{x:.1f}%" if x is not None else "N/A"
+
+        for strat, d in summary.items():
+            tree.insert(
+                "",
+                "end",
+                values=[
+                    strat,
+                    d["Trades"],
+                    fmt(sum(x for x in d["Entry"] if x is not None) / max(1, sum(x is not None for x in d["Entry"]))),
+                    fmt(sum(x for x in d["Exit"] if x is not None) / max(1, sum(x is not None for x in d["Exit"]))),
+                    fmt(sum(x for x in d["Trig"] if x is not None) / max(1, sum(x is not None for x in d["Trig"]))),
+                    fmt(sum(x for x in d["Ctx"] if x is not None) / max(1, sum(x is not None for x in d["Ctx"]))),
+                    fmt(sum(d["Skill"]) / len(d["Skill"]))
+                ]
+            )
+
+    def _populate_main_sidebar(self):
+        options = [
+            ("Back", self.back_to_main_menu),
+            ("Start market simulation", self.run_market_simulation),
+            ("Practice setups", self.run_practice_setups_updated),
+            ('market sim', self.run_market_sim),
+            ("Dashboard", self.open_dashboard),
+
+        ]
+
+        for text, cmd in options:
+            tk.Button(
+                self.sidebar_main_frame,
+                text=text,
+                command=cmd,
+                width=20,
+                bg="#333333",
+                fg="#ffffff",
+                activebackground="#555555",
+                activeforeground="#ffffff",
+                relief="flat",
+                font=("Arial", 12),
+            ).pack(pady=5, padx=10, anchor="w")
+
+        lbl = tk.Label(
+            self.main_content_frame,
+            text="Backtesting Mode",
+            bg="#2c2c2c",
+            fg="#ffffff",
+            font=("Arial", 16),
+        )
+        lbl.pack(pady=20)
+
+    def run_backtesting(self):
+        self._clear_main_content()
+        self._clear_sidebar()
+        self._populate_main_sidebar()
+
+    def run_market_sim(self):
+        self.current_mode = "simulation"
+        self.market_sim = BacktestingVisualizerSim(self.main_content_frame, self.sidebar_main_frame
+                                                   , self.run_backtesting)
+    def _log_completed_trade(
+            self,
+            symbol: str,
+            qty: int,
+            entry_price: float,
+            entry_time: datetime,
+            exit_price: float,
+            exit_time: datetime,
+    ):
+        """Log a completed trade (full exit) into the universal trade log."""
+
+        def get_price_category(price: float) -> str:
+            if price < 1:
+                return "<1"
+            if price < 5:
+                return "1-5"
+            if price < 10:
+                return "5-10"
+            if price < 20:
+                return "10-20"
+            return "20+"
+
+        def _reset_trade_metadata():
+            """Reset all metadata fields after a trade is fully logged."""
+
+            # Core metadata
+            self.current_exit_reason = ""
+            self.current_mistake_tags = []
+            self.current_emotions = ""
+            self.current_notes = ""  # entry notes
+            self.current_sell_notes = ""  # exit notes
+
+            # Setup / Strategy metadata
+            self.current_outcome_type = ""
+            self.current_exit_grade = ""
+            self.current_strategy_id = None
+            self.current_setup = None
+
+            # Environment metadata
+            self.current_news_type = None
+
+            print("[META] Trade metadata has been reset.")
+
+        if entry_price is None or entry_time is None:
+            print(f"[WARN] Missing entry data for {symbol}, cannot log trade.")
+            return
+
+        # ------------------------------ GET METADATA ------------------------------
+        strategy_id = getattr(self, "current_strategy_id", None)
+
+        # NEW FIELD ---------------------------
+        practice_strategy_id = None
+        if self.current_mode == "practice":
+            practice_strategy_id = strategy_id  # Strategy ID from practice journal
+        else:
+            practice_strategy_id = ""  # Market simulation trades
+
+        setup_name = getattr(self, "current_setup", None)
+        exit_reason = getattr(self, "current_exit_reason", "")
+        mistake_tags = getattr(self, "current_mistake_tags", [])
+        mistake_tags_str = ", ".join(mistake_tags)
+        emotions = getattr(self, "current_emotions", "")
+        notes_entry = getattr(self, "current_notes", "")
+        notes_exit = getattr(self, "current_sell_notes", "")
+        outcome_type = getattr(self, "current_outcome_type", "")
+        exit_grade = getattr(self, "current_exit_grade", "")
+        news_type = getattr(self, "current_news_type", "")
+        mode = getattr(self, "current_mode", "")
+        market_session = getattr(self, "selected_market", "")
+        price_category = get_price_category(entry_price)
+
+        # ------------------------------ CALCULATE P&L ------------------------------
+        profit_loss = (exit_price - entry_price) * qty
+
+        # ------------------------------ BUILD LOG ROW ------------------------------
+        trade_data = {
+            "trade_id": str(uuid.uuid4()),
+            "symbol": symbol,
+
+            # NEW FIELD 😊
+            "practice_strategy_id": practice_strategy_id,
+
+            "strategy_id": strategy_id,
+            "setup_name": setup_name,
+            "entry_price": entry_price,
+            "entry_time": entry_time,
+            "exit_price": exit_price,
+            "exit_time": exit_time,
+            "qty": qty,
+            "profit_loss": profit_loss,
+
+            "outcome_type": outcome_type,
+            "exit_grade": exit_grade,
+            "exit_reason": exit_reason,
+            "mistake_tags": mistake_tags_str,
+            "emotions": emotions,
+            "notes_entry": notes_entry,
+            "notes_exit": notes_exit,
+
+            "mode": mode,
+            "market_session": market_session,
+            "price_category": price_category,
+            "news_type": news_type,
+        }
+
+        # --- BUY METADATA (entry metadata from popup) ---
+        buy_meta = getattr(self, "_buy_meta", {})
+
+        trade_data["entry_setup"] = buy_meta.get("setup", "")
+        trade_data["entry_triggers"] = buy_meta.get("trigger", "")
+        trade_data["entry_context"] = buy_meta.get("context", "")
+        trade_data["entry_quality"] = buy_meta.get("quality", "")
+        trade_data["entry_timing"] = buy_meta.get("timing", "")
+        trade_data["entry_size"] = buy_meta.get("size", "")
+        trade_data["entry_news"] = buy_meta.get("news", "")
+        trade_data["entry_notes"] = buy_meta.get("entry_notes", "")
+
+        # ------------------------------ SAVE ------------------------------
+        self.file_manager.save_trade_log_row(trade_data)
+        self.trade_log_df = pd.concat(
+            [self.trade_log_df, pd.DataFrame([trade_data])],
+            ignore_index=True,
+        )
+
+        print(f"[LOG] Trade completed → {symbol}, qty={qty}, P/L={profit_loss:.2f}")
+
+        _reset_trade_metadata()
+
+    # ------------------------------------------------------------------
+    # PRACTICE SETUPS (STRATEGY JOURNAL-DRIVEN REPLAY)
+    # ------------------------------------------------------------------
+    def run_practice_setups_updated(self):
+        self.current_mode = "practice"
+
+        PracticeStrategySim.PracticeStrategySim(
+            parent_frame=self.main_content_frame,
+            sidebar_frame=self.sidebar_main_frame,
+            backtesting=self.run_backtesting
+        )
+    # ------------------------------------------------------------------
+    # MARKET SIMULATION (TOP GAINERS, 1m/5m, BUY/SELL)
+    # ------------------------------------------------------------------
+    def run_market_simulation(self):
+        """
+        Main entry for top-gainer style market simulation with:
+          - date selection
+          - pre/day/after market
+          - 1m / 5m candles
+          - persistent chart
+          - simulated Buy/Sell
+        """
+        self.current_mode = "simulation"
+
+        # Reset sim state
+        self.sim_starting_balance = 3000.0
+        self.sim_cash = self.sim_starting_balance
+        self.sim_positions = {}
+        self.sim_last_buy_prices = {}
+        self.sim_trade_history = []
+
+        # Clear UI and state
+        self._clear_main_content()
+        self._clear_sidebar()
+
+        self.current_time = None
+        self.filtered_market_gainers_list_df = None
+        self.selected_date = None
+        self.selected_market = None
+        self.selected_symbol = None
+        self.symbol_buttons = {}
+
+        self.prev_xlim = None
+        self.prev_ylim = None
+        self.current_axes = None
+
+        # Reset chart figure references (will be created on first plot)
+        self.chart_fig = None
+        self.chart_canvas = None
+        self.chart_toolbar = None
+        self.ax_main = None
+        self.ax_macd = None
+        self.ax_vol = None
+
+        self.trade_manager = TradeManagerAndJournaling.TradeManager(self.main_content_frame)
+        # ------------------------------------------------------------------
+        # Data utilities
+        # ------------------------------------------------------------------
+        def preprocess_indicators(df: pd.DataFrame) -> pd.DataFrame:
+            if "EMA9" in df.columns and "MACD_signal" in df.columns:
+                return df
+            df = df.copy()
+            close = df["close"]
+            df["EMA9"] = close.ewm(span=9, adjust=False).mean()
+            df["EMA21"] = close.ewm(span=21, adjust=False).mean()
+            df["EMA50"] = close.ewm(span=50, adjust=False).mean()
+            ema12 = close.ewm(span=12, adjust=False).mean()
+            ema26 = close.ewm(span=26, adjust=False).mean()
+            df["MACD"] = ema12 - ema26
+            df["MACD_signal"] = df["MACD"].ewm(span=9, adjust=False).mean()
+            return df
+
+        def get_symbol_data(symbol: str) -> pd.DataFrame | None:
+            if symbol in self.processed_cache:
+                return self.processed_cache[symbol]
+
+            if symbol in self.stock_cache:
+                df = self.stock_cache[symbol]
+            else:
+                df = self.file_manager.get_stock(symbol)
+                if df is None or df.empty:
+                    print(f"Stock data for {symbol} not found.")
+                    return None
+
+                ts = pd.to_datetime(df["timestamp"].astype(str).str[:19], errors="coerce")
+
+                # treat data as Eastern, drop tz for Tk logic
+                if ts.dt.tz is None:
+                    ts = ts.dt.tz_localize(
+                        "US/Eastern",
+                        ambiguous="infer",
+                        nonexistent="shift_forward",
+                    )
+                else:
+                    ts = ts.dt.tz_convert("US/Eastern")
+
+                df["timestamp"] = ts.dt.tz_localize(None)
+                df = df.sort_values("timestamp").reset_index(drop=True)
+                df["date"] = df["timestamp"].dt.date
+                self.stock_cache[symbol] = df
+
+            df = df.copy().sort_values("timestamp").reset_index(drop=True)
+            if "date" not in df.columns:
+                df["date"] = df["timestamp"].dt.date
+
+            df = preprocess_indicators(df)
+            self.processed_cache[symbol] = df
+            return df
+
+        def get_day_slice(df: pd.DataFrame, day_date) -> pd.DataFrame:
+            return df.loc[df["date"] == day_date]
+
+        def aggregate_5min(df1m: pd.DataFrame) -> pd.DataFrame:
+            if df1m.empty:
+                return df1m
+
+            g = df1m.copy().sort_values("timestamp").set_index("timestamp")
+            for c in ["open", "high", "low", "close", "volume"]:
+                g[c] = pd.to_numeric(g[c], errors="coerce")
+
+            res = g.resample("5min", label="right", closed="right")
+            ohlc = res.agg(
+                {
+                    "open": "first",
+                    "high": "max",
+                    "low": "min",
+                    "close": "last",
+                    "volume": "sum",
+                }
+            )
+
+            if "vwap" in g.columns:
+                g["vwap"] = pd.to_numeric(g["vwap"], errors="coerce")
+                vwap5 = (
+                    g["vwap"]
+                    .resample("5min", label="right", closed="right")
+                    .last()
+                    .rename("vwap")
+                )
+                out = ohlc.join(vwap5)
+            else:
+                out = ohlc
+
+            out = out.dropna(subset=["open", "close"]).reset_index()
+            out["date"] = out["timestamp"].dt.date
+
+            close = out["close"]
+            out["EMA9"] = close.ewm(span=9, adjust=False).mean()
+            out["EMA21"] = close.ewm(span=21, adjust=False).mean()
+            out["EMA50"] = close.ewm(span=50, adjust=False).mean()
+            ema12 = close.ewm(span=12, adjust=False).mean()
+            ema26 = close.ewm(span=26, adjust=False).mean()
+            out["MACD"] = ema12 - ema26
+            out["MACD_signal"] = out["MACD"].ewm(span=9, adjust=False).mean()
+
+            return out
+
+        # ------------------------------------------------------------------
+        # Chart rendering: persistent figure with 3 axes
+        # ------------------------------------------------------------------
+        def plot_stock_chart(stock_data: pd.DataFrame, restore_limits: bool = True):
+            s = stock_data.copy()
+            s.set_index("timestamp", inplace=True)
+            ohlcv = s[["open", "high", "low", "close", "volume"]]
+
+            market_colors = mpf.make_marketcolors(
+                up="green",
+                down="red",
+                edge="black",
+                wick="black",
+                volume="in",
+            )
+
+            plot_style = mpf.make_mpf_style(
+                base_mpf_style="default",
+                marketcolors=market_colors,
+                facecolor="(0.1, 0.1, 0.1)",
+            )
+
+            from matplotlib.gridspec import GridSpec
+
+            if self.chart_fig is None:
+                self.chart_fig = mpf.figure(figsize=(10, 6), style=plot_style)
+                gs = GridSpec(3, 1, height_ratios=[3.5, 1, 1], figure=self.chart_fig)
+                self.ax_main = self.chart_fig.add_subplot(gs[0, 0])
+                self.ax_macd = self.chart_fig.add_subplot(gs[1, 0], sharex=self.ax_main)
+                self.ax_vol = self.chart_fig.add_subplot(gs[2, 0], sharex=self.ax_main)
+
+                self.chart_canvas = FigureCanvasTkAgg(
+                    self.chart_fig,
+                    master=self.main_content_frame,
+                )
+                self.chart_canvas.draw()
+                widget = self.chart_canvas.get_tk_widget()
+                widget.pack(fill="both", expand=True)
+
+                self.chart_toolbar = NavigationToolbar2Tk(
+                    self.chart_canvas,
+                    self.main_content_frame,
+                )
+                self.chart_toolbar.update()
+                self.chart_toolbar.pack(side="top", fill="x")
+
+            xlim = (
+                self.ax_main.get_xlim()
+                if (self.current_axes is not None and restore_limits)
+                else None
+            )
+            ylim = (
+                self.ax_main.get_ylim()
+                if (self.current_axes is not None and restore_limits)
+                else None
+            )
+
+            self.ax_main.cla()
+            self.ax_macd.cla()
+            self.ax_vol.cla()
+
+            addplots = []
+            if "vwap" in s.columns:
+                addplots.append(
+                    mpf.make_addplot(
+                        s["vwap"],
+                        ax=self.ax_main,
+                        color="darkorange",
+                        width=1,
+                    )
+                )
+            addplots.append(
+                mpf.make_addplot(
+                    s["EMA9"],
+                    ax=self.ax_main,
+                    color="green",
+                    width=1,
+                )
+            )
+            addplots.append(
+                mpf.make_addplot(
+                    s["EMA21"],
+                    ax=self.ax_main,
+                    color="blue",
+                    width=1,
+                )
+            )
+            addplots.append(
+                mpf.make_addplot(
+                    s["EMA50"],
+                    ax=self.ax_main,
+                    color="purple",
+                    width=1,
+                )
+            )
+            addplots.append(
+                mpf.make_addplot(
+                    s["MACD"],
+                    ax=self.ax_macd,
+                    color="magenta",
+                    width=1,
+                )
+            )
+            addplots.append(
+                mpf.make_addplot(
+                    s["MACD_signal"],
+                    ax=self.ax_macd,
+                    color="cyan",
+                    width=1,
+                )
+            )
+
+            mpf.plot(
+                ohlcv,
+                type="candle",
+                style=plot_style,
+                ax=self.ax_main,
+                volume=self.ax_vol,
+                addplot=addplots,
+                returnfig=False,
+                warn_too_much_data=1_000_000,
+                update_width_config=dict(
+                    candle_linewidth=0.6,
+                    candle_width=0.6,
+                ),
+            )
+
+            # Buy line for this symbol
+            buy_price = self.sim_last_buy_prices.get(self.selected_symbol)
+            if buy_price is not None:
+                self.ax_main.axhline(
+                    buy_price,
+                    linestyle="--",
+                    linewidth=1,
+                    color="yellow",
+                )
+                self.ax_main.text(
+                    0.99,
+                    buy_price,
+                    f" Buy @ {buy_price:.2f}",
+                    color="yellow",
+                    fontsize=8,
+                    ha="right",
+                    va="bottom",
+                    transform=self.ax_main.get_yaxis_transform(),
+                )
+
+            for ax in (self.ax_main, self.ax_macd, self.ax_vol):
+                ax.grid(False)
+                ax.set_facecolor("#1c1c1c")
+                ax.tick_params(axis="both", colors="white")
+
+            self.chart_fig.patch.set_facecolor("#1c1c1c")
+            self.ax_main.set_title(
+                f"{self.selected_symbol} Candlestick Chart",
+                fontsize=14,
+                color="white",
+            )
+            self.ax_main.set_ylabel("Price", fontsize=10, color="white")
+            self.ax_vol.set_ylabel("Volume", fontsize=10, color="white")
+            self.ax_macd.set_ylabel("MACD", fontsize=9, color="white")
+
+            if not restore_limits:
+                for ax in (self.ax_main, self.ax_macd, self.ax_vol):
+                    ax.relim()
+                    ax.autoscale_view()
+
+            if restore_limits and xlim is not None:
+                self.ax_main.set_xlim(xlim)
+            if restore_limits and ylim is not None:
+                self.ax_main.set_ylim(ylim)
+
+            self.ax_main.set_position([0.07, 0.52, 0.90, 0.43])
+            self.ax_macd.set_position([0.08, 0.30, 0.90, 0.13])
+            self.ax_vol.set_position([0.08, 0.06, 0.90, 0.20])
+
+            self.current_axes = self.ax_main
+            self.chart_canvas.draw_idle()
+
+        # ------------------------------------------------------------------
+        # Price helpers
+        # ------------------------------------------------------------------
+        def get_current_price(symbol: str):
+            if (
+                self.current_time is None
+                or self.selected_date is None
+                or symbol is None
+            ):
+                return None
+
+            df = get_symbol_data(symbol)
+            if df is None or df.empty:
+                return None
+
+            day_date = pd.to_datetime(self.selected_date).date()
+            day = get_day_slice(df, day_date)
+            if day.empty:
+                return None
+
+            up_to = day[day["timestamp"] <= self.current_time]
+            if up_to.empty:
+                return None
+
+            return float(up_to.iloc[-1]["close"])
+
+        def update_trading_labels():
+            if not hasattr(self, "trade_cash_label"):
+                return
+
+            cash = self.sim_cash
+            symbol = self.selected_symbol
+            pos = int(self.sim_positions.get(symbol, 0)) if symbol else 0
+            price_val = get_current_price(symbol) if symbol else None
+            price = float(price_val) if price_val is not None else 0.0
+            equity = cash + pos * price
+
+            self.trade_cash_label.config(text=f"Cash: ${cash:,.2f}")
+            self.trade_position_label.config(
+                text=f"Position ({symbol or '-'}) : {pos} sh"
+            )
+            self.trade_equity_label.config(text=f"Equity: ${equity:,.2f}")
+
+        # ------------------------------------------------------------------
+        # Gains calc + sidebar
+        # ------------------------------------------------------------------
+        def compute_last_close_per_symbol():
+            if (
+                self.filtered_market_gainers_list_df is None
+                or self.filtered_market_gainers_list_df.empty
+            ):
+                print("self.filtered_market_gainers_list_df is None or empty L1356")
+                return
+
+            ct = self.current_time
+            day_str = self.selected_date
+            day_date = pd.to_datetime(day_str).date()
+
+            for symbol in self.filtered_market_gainers_list_df["symbol"]:
+                df = get_symbol_data(symbol)
+                if df is None or df.empty:
+                    continue
+
+                day = get_day_slice(df, day_date)
+
+                if ct.strftime("%H:%M:%S") <= "09:30:59":
+                    prev_cut = df[df["timestamp"] < pd.Timestamp(day_str)]
+                    if not prev_cut.empty:
+                        prev_day = prev_cut["timestamp"].dt.date.max()
+                        prev_rows = df[df["date"] == prev_day]
+                        if not prev_rows.empty:
+                            prev_rows = prev_rows[
+                                prev_rows["timestamp"].dt.strftime("%H:%M:%S")
+                                < "16:01:00"
+                            ]
+                            if not prev_rows.empty:
+                                last_close = float(prev_rows.iloc[-1]["close"])
+                                self.filtered_market_gainers_list_df.loc[
+                                    self.filtered_market_gainers_list_df["symbol"]
+                                    == symbol,
+                                    "last_close_price",
+                                ] = last_close
+                else:
+                    base = day[
+                        day["timestamp"].dt.strftime("%H:%M:%S") <= "09:30:59"
+                    ]
+                    if not base.empty:
+                        last_close = float(base.iloc[-1]["close"])
+                        self.filtered_market_gainers_list_df.loc[
+                            self.filtered_market_gainers_list_df["symbol"]
+                            == symbol,
+                            "last_close_price",
+                        ] = last_close
+
+        def calculate_daily_gain_and_sort():
+            if (
+                self.filtered_market_gainers_list_df is None
+                or self.filtered_market_gainers_list_df.empty
+            ):
+                return
+
+            ct = self.current_time
+            day_str = self.selected_date
+            day_date = pd.to_datetime(day_str).date()
+
+            gains = []
+            for symbol in self.filtered_market_gainers_list_df["symbol"]:
+                df = get_symbol_data(symbol)
+                if df is None or df.empty:
+                    gains.append(0.0)
+                    continue
+
+                day = get_day_slice(df, day_date)
+                if day.empty:
+                    gains.append(0.0)
+                    continue
+
+                up_to = day[day["timestamp"] <= ct]
+                if up_to.empty:
+                    gains.append(0.0)
+                    continue
+                current_close = float(up_to.iloc[-1]["close"])
+
+                row = self.filtered_market_gainers_list_df.loc[
+                    self.filtered_market_gainers_list_df["symbol"] == symbol
+                ]
+                last_close_price = (
+                    float(row["last_close_price"].values[0]) if not row.empty else 0.0
+                )
+                if last_close_price <= 0:
+                    gains.append(0.0)
+                else:
+                    gains.append(
+                        (current_close - last_close_price)
+                        / last_close_price
+                        * 100.0
+                    )
+
+            self.filtered_market_gainers_list_df["gain"] = gains
+            self.filtered_market_gainers_list_df.sort_values(
+                by="gain",
+                ascending=False,
+                inplace=True,
+                ignore_index=True,
+            )
+
+        def build_or_update_sidebar_buttons():
+            if not hasattr(self, "symbol_buttons"):
+                self.symbol_buttons = {}
+
+            for _, row in self.filtered_market_gainers_list_df.iterrows():
+                symbol = row["symbol"]
+                gain_value = (
+                    round(float(row["gain"]), 2)
+                    if pd.notna(row["gain"])
+                    else 0.0
+                )
+                label = f"{symbol} {gain_value}"
+
+                if symbol not in self.symbol_buttons:
+                    btn = tk.Button(
+                        self.scrollable_side_frame,
+                        text=label,
+                        bg="#555555",
+                        fg="white",
+                        font=("Arial", 12),
+                        relief="flat",
+                        command=lambda symb=symbol: start_trading_symbol(symb),
+                    )
+                    self.symbol_buttons[symbol] = btn
+                    btn.pack(fill="x", padx=10, pady=5)
+                else:
+                    self.symbol_buttons[symbol].config(text=label)
+
+            for symbol in list(self.symbol_buttons.keys()):
+                self.symbol_buttons[symbol].pack_forget()
+            for symbol in self.filtered_market_gainers_list_df["symbol"]:
+                self.symbol_buttons[symbol].pack(fill="x", padx=10, pady=5)
+
+        # ------------------------------------------------------------------
+        # Trading controls (buy/sell/reset/positions)
+        # ------------------------------------------------------------------
+        def _create_trading_controls():
+            trade_frame = tk.LabelFrame(
+                self.sidebar_main_frame,
+                text="Trading (Sim)",
+                bg="#1c1c1c",
+                fg="white",
+                font=("Arial", 11),
+            )
+            trade_frame.pack(pady=5, padx=10, fill="x")
+
+            self.trade_last_buy_label = tk.Label(
+                trade_frame,
+                bg="#1c1c1c",
+                fg="white",
+                anchor="w",
+                font=("Arial", 11),
+                text="Last Buy Price: -",
+            )
+            self.trade_last_buy_label.pack(fill="x", pady=(0, 5))
+
+            self.trade_cash_label = tk.Label(
+                trade_frame,
+                bg="#1c1c1c",
+                fg="white",
+                anchor="w",
+                font=("Arial", 11),
+            )
+            self.trade_cash_label.pack(fill="x")
+
+            self.trade_position_label = tk.Label(
+                trade_frame,
+                bg="#1c1c1c",
+                fg="white",
+                anchor="w",
+                font=("Arial", 11),
+            )
+            self.trade_position_label.pack(fill="x")
+
+            self.trade_equity_label = tk.Label(
+                trade_frame,
+                bg="#1c1c1c",
+                fg="white",
+                anchor="w",
+                font=("Arial", 11),
+            )
+            self.trade_equity_label.pack(fill="x", pady=(0, 5))
+
+            qty_row = tk.Frame(trade_frame, bg="#1c1c1c")
+            qty_row.pack(fill="x", pady=(0, 5))
+
+            tk.Label(
+                qty_row,
+                text="Qty:",
+                bg="#1c1c1c",
+                fg="white",
+            ).pack(side="left")
+
+            qty_var = tk.StringVar(value="10")
+            qty_entry = tk.Entry(qty_row, textvariable=qty_var, width=6)
+            qty_entry.pack(side="left", padx=5)
+
+            def buy():
+                if self.selected_symbol is None:
+                    print("No symbol selected.")
+                    return
+
+                price = get_current_price(self.selected_symbol)
+                if price is None:
+                    print("No price available for current time.")
+                    return
+
+                try:
+                    qty = int(qty_var.get())
+                except ValueError:
+                    print("Invalid quantity.")
+                    return
+
+                if qty <= 0:
+                    return
+
+                cost = price * qty
+                if cost > self.sim_cash:
+                    print("Not enough cash to buy.")
+                    return
+
+                # ---------- NEW: collect ENTRY metadata (reason, tags, emotions, etc.) ----------
+                # This will also prefill from current_strategy_row if you're in practice mode.
+                self.trade_manager.popup_buy_metadata(
+                    symbol=self.selected_symbol,
+                )
+
+                # -------------------------------------------------------------------------------
+
+                # Execute the simulated buy
+                self.sim_cash -= cost
+                self.sim_positions[self.selected_symbol] = \
+                    self.sim_positions.get(self.selected_symbol, 0) + qty
+
+                # Save entry snapshot for later logging when you fully exit
+                self.entry_prices[self.selected_symbol] = price
+                self.entry_times[self.selected_symbol] = self.current_time
+
+                self.sim_trade_history.append({
+                    "time": self.current_time,
+                    "symbol": self.selected_symbol,
+                    "side": "BUY",
+                    "qty": qty,
+                    "price": price,
+                    "cost": cost,
+                })
+
+                # Track last buy price per symbol (for the yellow line)
+                self.sim_last_buy_prices[self.selected_symbol] = price
+                self.trade_last_buy_label.config(text=f"Last Buy Price: ${price:.2f}")
+
+                update_trading_labels()
+
+            def sell():
+                if self.selected_symbol is None:
+                    return
+
+                price = get_current_price(self.selected_symbol)
+                if price is None:
+                    return
+
+                try:
+                    qty = int(qty_var.get() or 0)
+                except ValueError:
+                    return
+                if qty <= 0:
+                    return
+
+                pos = self.sim_positions.get(self.selected_symbol, 0)
+                if pos == 0:
+                    return
+
+                # ---- open the metadata popup -------------------------------
+                self.trade_manager.popup_sell_metadata(
+                    self.selected_symbol,
+                    qty,
+                    self.entry_prices.get(self.selected_symbol, 0),
+                    price
+                )
+                # (the popup will call _execute_market_sell when “Exit & Log” is pressed)
+
+            def reset_sim():
+                self.sim_cash = self.sim_starting_balance
+                self.sim_positions = {}
+                self.sim_trade_history = []
+                self.sim_last_buy_prices = {}
+                self.entry_times.clear()
+                self.entry_prices.clear()
+                self.trade_last_buy_label.config(text="Last Buy Price: -")
+                update_trading_labels()
+                print("Simulation reset to $1000 and positions cleared.")
+
+            def show_positions():
+                win = tk.Toplevel(self.sidebar_main_frame)
+                win.title("Open Positions")
+                win.configure(bg="#1c1c1c")
+
+                tk.Label(
+                    win,
+                    text="Current Positions",
+                    bg="#1c1c1c",
+                    fg="white",
+                    font=("Arial", 12, "bold"),
+                ).pack(pady=5)
+
+                if not self.sim_positions:
+                    tk.Label(
+                        win,
+                        text="No open positions.",
+                        bg="#1c1c1c",
+                        fg="white",
+                        font=("Arial", 11),
+                    ).pack(pady=5)
+                    return
+
+                for symb, qty in self.sim_positions.items():
+                    price = get_current_price(symb)
+                    price = price if price is not None else 0.0
+                    value = price * qty
+                    tk.Label(
+                        win,
+                        text=f"{symb}: {qty} sh @ ${price:.2f} = ${value:,.2f}",
+                        bg="#1c1c1c",
+                        fg="white",
+                        font=("Arial", 11),
+                        anchor="w",
+                    ).pack(fill="x", padx=10, pady=2)
+
+            btn_row = tk.Frame(trade_frame, bg="#1c1c1c")
+            btn_row.pack(fill="x", pady=5)
+
+            tk.Button(
+                btn_row,
+                text="Buy",
+                bg="#228B22",
+                fg="white",
+                font=("Arial", 11),
+                relief="flat",
+                command=buy,
+            ).pack(side="left", expand=True, fill="x", padx=2)
+
+            tk.Button(
+                btn_row,
+                text="Sell",
+                bg="#8B0000",
+                fg="white",
+                font=("Arial", 11),
+                relief="flat",
+                command=sell,
+            ).pack(side="left", expand=True, fill="x", padx=2)
+
+            tk.Button(
+                trade_frame,
+                text="Reset / Clear",
+                bg="#555555",
+                fg="white",
+                font=("Arial", 10),
+                relief="flat",
+                command=reset_sim,
+            ).pack(fill="x", pady=(5, 0))
+
+            tk.Button(
+                trade_frame,
+                text="Positions",
+                bg="#444444",
+                fg="white",
+                font=("Arial", 11),
+                relief="flat",
+                command=show_positions,
+            ).pack(fill="x", pady=(5, 0))
+
+            update_trading_labels()
+
+        # ------------------------------------------------------------------
+        # Time stepper
+        # ------------------------------------------------------------------
+        def _create_forward_backward_time_command():
+            button_frame = tk.Frame(self.sidebar_main_frame, bg="#1c1c1c")
+            button_frame.pack(pady=10, padx=10, fill="x", anchor="w")
+
+            time_label = tk.Label(
+                button_frame,
+                text=f"Current Date:{self.selected_date} / {self.current_time.strftime('%H:%M:%S')}",
+                bg="#1c1c1c",
+                fg="white",
+                font=("Arial", 12),
+            )
+            time_label.pack(padx=5, pady=5)
+
+            def shift_time(direction: int):
+                if self.current_axes is not None:
+                    self.prev_xlim = self.current_axes.get_xlim()
+                    self.prev_ylim = self.current_axes.get_ylim()
+
+                self.current_time += timedelta(minutes=direction)
+                time_label.config(
+                    text=f"Current Date:{self.selected_date} / {self.current_time.strftime('%H:%M:%S')}"
+                )
+
+                calculate_daily_gain_and_sort()
+                build_or_update_sidebar_buttons()
+
+                if self.selected_symbol is not None:
+                    start_trading_symbol(self.selected_symbol, restore_limits=True)
+
+                update_trading_labels()
+
+            tk.Button(
+                button_frame,
+                text="⏪ Backward",
+                bg="#555555",
+                fg="white",
+                font=("Arial", 12),
+                relief="flat",
+                command=lambda: shift_time(-1),
+            ).pack(side="left", padx=5, pady=5)
+
+            tk.Button(
+                button_frame,
+                text="Forward ⏩",
+                bg="#555555",
+                fg="white",
+                font=("Arial", 12),
+                relief="flat",
+                command=lambda: shift_time(1),
+            ).pack(side="right", padx=5, pady=5)
+
+        # ------------------------------------------------------------------
+        # Resolution controls
+        # ------------------------------------------------------------------
+        def _create_resolution_controls():
+            if not hasattr(self, "chart_resolution"):
+                self.chart_resolution = "1min"
+
+            resolution_frame = tk.Frame(self.sidebar_main_frame, bg="#1c1c1c")
+            resolution_frame.pack(pady=5)
+
+            tk.Label(
+                resolution_frame,
+                text="Resolution:",
+                fg="white",
+                bg="#1c1c1c",
+                font=("Arial", 12),
+            ).pack(side="left", padx=5)
+
+            def set_res(res: str):
+                if getattr(self, "chart_resolution", None) != res:
+                    self.chart_resolution = res
+                    self._just_changed_resolution = True
+                    self.prev_xlim = None
+                    self.prev_ylim = None
+                    if self.selected_symbol is not None:
+                        start_trading_symbol(self.selected_symbol, restore_limits=False)
+
+            tk.Button(
+                resolution_frame,
+                text="1 Minute",
+                bg="#555555",
+                fg="white",
+                font=("Arial", 12),
+                relief="flat",
+                command=lambda: set_res("1min"),
+            ).pack(side="left", padx=5)
+
+            tk.Button(
+                resolution_frame,
+                text="5 Minute",
+                bg="#555555",
+                fg="white",
+                font=("Arial", 12),
+                relief="flat",
+                command=lambda: set_res("5min"),
+            ).pack(side="left", padx=5)
+
+        # ------------------------------------------------------------------
+        # Back button
+        # ------------------------------------------------------------------
+        def _create_back_button(command, input_arg=None):
+            if input_arg is None:
+                back_button = tk.Button(
+                    self.sidebar_main_frame,
+                    text="Back",
+                    bg="#333333",
+                    fg="white",
+                    font=("Arial", 12),
+                    relief="flat",
+                    command=lambda: command(),
+                )
+            else:
+                back_button = tk.Button(
+                    self.sidebar_main_frame,
+                    text="Back",
+                    bg="#333333",
+                    fg="white",
+                    font=("Arial", 12),
+                    relief="flat",
+                    command=lambda: command(input_arg),
+                )
+            back_button.pack(fill="x", padx=5, pady=5)
+
+        # ------------------------------------------------------------------
+        # Symbol selection + chart update
+        # ------------------------------------------------------------------
+        def start_trading_symbol(symbol: str, restore_limits=None):
+            is_new_symbol = self.selected_symbol != symbol
+            self.selected_symbol = symbol
+
+            if hasattr(self, "trade_last_buy_label"):
+                bp = self.sim_last_buy_prices.get(symbol)
+                if bp is not None:
+                    self.trade_last_buy_label.config(
+                        text=f"Last Buy Price: ${bp:.2f}"
+                    )
+                else:
+                    self.trade_last_buy_label.config(text="Last Buy Price: -")
+
+            df = get_symbol_data(symbol)
+            if df is None or df.empty:
+                print(f"No data for {symbol}.")
+                return
+
+            day_date = pd.to_datetime(self.selected_date).date()
+            day = get_day_slice(df, day_date)
+            if day.empty:
+                print(f"No data for {symbol} on {self.selected_date}.")
+                return
+
+            filtered = day[day["timestamp"] <= self.current_time]
+            if filtered.empty:
+                print(f"No data for {symbol} up to {self.current_time}.")
+                return
+
+            if self.chart_resolution == "5min":
+                filtered = aggregate_5min(filtered)
+
+            if restore_limits is None:
+                restore_limits = (
+                    (not is_new_symbol)
+                    and (not getattr(self, "_just_changed_resolution", False))
+                )
+
+            if not restore_limits:
+                self.prev_xlim = None
+                self.prev_ylim = None
+
+            plot_stock_chart(filtered, restore_limits=restore_limits)
+            update_trading_labels()
+
+            if getattr(self, "_just_changed_resolution", False):
+                self._just_changed_resolution = False
+
+        # ------------------------------------------------------------------
+        # Market / date selection logic
+        # ------------------------------------------------------------------
+        def load_choose_symbol_start_sim_buttons(selected_market_op: str):
+            self._clear_frame(self.sidebar_main_frame)
+            self.selected_market = selected_market_op
+
+            if self.selected_market == "Pre Market":
+                market_data = self.file_manager.get_premarket_gainers_list()
+                self.current_time = datetime.strptime(
+                    f"{self.selected_date} 05:10:00",
+                    "%Y-%m-%d %H:%M:%S",
+                )
+            elif self.selected_market == "Day Market":
+                market_data = self.file_manager.get_day_top_gainers_list()
+                self.current_time = datetime.strptime(
+                    f"{self.selected_date} 09:31:00",
+                    "%Y-%m-%d %H:%M:%S",
+                )
+            elif self.selected_market == "After Market":
+                market_data = self.file_manager.get_aftermarket_gainers_list()
+                self.current_time = datetime.strptime(
+                    f"{self.selected_date} 16:01:00",
+                    "%Y-%m-%d %H:%M:%S",
+                )
+            else:
+                market_data = None
+
+            _create_back_button(load_choose_market_buttons, self.selected_date)
+            _create_forward_backward_time_command()
+            _create_resolution_controls()
+            _create_trading_controls()
+
+            if market_data is not None and not market_data.empty:
+                self.filtered_market_gainers_list_df = market_data[
+                    market_data["timestamp"].astype(str).str[:10]
+                    == self.selected_date
+                ].copy()
+
+                self.filtered_market_gainers_list_df["gain"] = 0.0
+                self.filtered_market_gainers_list_df["last_close_price"] = 0.0
+
+                tk.Label(
+                    self.sidebar_main_frame,
+                    text="Select a stock:",
+                    fg="white",
+                    bg="#1c1c1c",
+                    font=("Arial", 12),
+                ).pack(pady=5)
+
+                canvas = tk.Canvas(self.sidebar_main_frame, bg="#1c1c1c")
+                scrollbar = ttk.Scrollbar(
+                    self.sidebar_main_frame,
+                    orient="vertical",
+                    command=canvas.yview,
+                )
+                self.scrollable_side_frame = tk.Frame(canvas, bg="#1c1c1c")
+
+                self.scrollable_side_frame.bind(
+                    "<Configure>",
+                    lambda e: canvas.configure(scrollregion=canvas.bbox("all")),
+                )
+
+                canvas.create_window((0, 0), window=self.scrollable_side_frame, anchor="nw")
+                canvas.configure(yscrollcommand=scrollbar.set)
+
+                scrollbar.pack(side="right", fill="y")
+                canvas.pack(side="left", fill="both", expand=True)
+
+                compute_last_close_per_symbol()
+                calculate_daily_gain_and_sort()
+                build_or_update_sidebar_buttons()
+            else:
+                print(f"No data source available for {selected_market_op} market.")
+
+        def load_choose_market_buttons(date_str: str):
+            self._clear_frame(self.sidebar_main_frame)
+            self.selected_date = date_str
+            self.symbol_buttons = {}
+
+            _create_back_button(load_choose_date_buttons)
+            for op in ["Pre Market", "Day Market", "After Market"]:
+                tk.Button(
+                    self.sidebar_main_frame,
+                    text=op,
+                    bg="#555555",
+                    fg="white",
+                    font=("Arial", 12),
+                    relief="flat",
+                    command=lambda ops=op: load_choose_symbol_start_sim_buttons(ops),
+                ).pack(fill="x", padx=10, pady=5)
+
+        def load_choose_date_buttons():
+            def setup_back_button():
+                button_frame = tk.Frame(self.scrollable_side_frame, bg="#1c1c1c")
+                button_frame.pack(pady=10, padx=10, fill="x", anchor="w")
+                back_button = tk.Button(
+                    button_frame,
+                    text="Back",
+                    bg="#333333",
+                    fg="white",
+                    font=("Arial", 12),
+                    relief="flat",
+                    command=self.run_backtesting,
+                )
+                back_button.pack(fill="x", padx=5, pady=5)
+
+            self._clear_sidebar()
+            canvas = tk.Canvas(self.sidebar_main_frame, bg="black")
+            scrollbar = ttk.Scrollbar(
+                self.sidebar_main_frame,
+                orient="vertical",
+                command=canvas.yview,
+            )
+            canvas.configure(yscrollcommand=scrollbar.set)
+            self.scrollable_side_frame = tk.Frame(canvas, bg="black")
+            canvas.create_window((0, 0), window=self.scrollable_side_frame, anchor="nw")
+            scrollbar.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            self.scrollable_side_frame.bind(
+                "<Configure>",
+                lambda event: canvas.configure(scrollregion=canvas.bbox("all")),
+            )
+
+            setup_back_button()
+
+            pre_market_list_df = self.file_manager.get_premarket_gainers_list()
+            if pre_market_list_df is not None and "timestamp" in pre_market_list_df.columns:
+                available_dates = (
+                    pre_market_list_df["timestamp"]
+                    .astype(str)
+                    .str[:10]
+                    .unique()
+                )
+                available_dates = sorted(available_dates, key=pd.to_datetime, reverse=True)
+                for date_str in available_dates:
+                    tk.Button(
+                        self.scrollable_side_frame,
+                        text=str(date_str),
+                        bg="#555555",
+                        fg="white",
+                        font=("Arial", 12),
+                        relief="flat",
+                        command=lambda d=date_str: load_choose_market_buttons(d),
+                    ).pack(fill="x", padx=10, pady=5)
+            else:
+                print("No date column found in pre-market data.")
+
+        # Kick off date selection
+        load_choose_date_buttons()

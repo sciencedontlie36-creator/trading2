@@ -1,0 +1,313 @@
+# StockVisualizerAndSim.py
+from datetime import timedelta
+import pandas as pd
+import mplfinance as mpf
+import matplotlib.pyplot as plt
+import tkinter as tk
+from matplotlib.gridspec import GridSpec
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+
+# Robust toolbar import (works across more Matplotlib builds)
+try:
+    from matplotlib.backends.backend_tkagg import NavigationToolbar2Tk
+except Exception:
+    from matplotlib.backends._backend_tk import NavigationToolbar2Tk
+
+
+class StockVisualizerAndSim:
+    """
+    PURE chart + time engine.
+
+    Responsibilities:
+    - Candle slicing by time
+    - Resolution switching (1m / 5m)
+    - Indicator calculation
+    - Chart rendering
+    - Zoom persistence ✅
+
+    ABSOLUTELY NO:
+    - trade logic
+    - cash / positions
+    - journaling
+    - metadata
+    """
+
+    def __init__(self, parent_frame, stock_df: pd.DataFrame, start_time):
+        self.parent = parent_frame
+        self.stock_df = stock_df.copy()
+        self.current_time = start_time
+
+        self.resolution = "1min"
+        self.first_draw = True
+
+        self.chart_container = None
+        self.chart_fig = None
+        self.chart_canvas = None
+        self.chart_toolbar = None
+        self.ax_main = None
+        self.ax_macd = None
+        self.ax_vol = None
+
+        # 🔧 Zoom state persistence
+        self.stored_xlim = None
+        self.stored_ylim = None
+
+        self._prepare_dataframe()
+        self._configure_chart_style()
+        self._build_chart_area()
+
+    # ---------------------------------------------------------
+    # DATA PREP
+    # ---------------------------------------------------------
+    def _prepare_dataframe(self):
+        # Only parse if not already datetime
+        if not pd.api.types.is_datetime64_any_dtype(self.stock_df["timestamp"]):
+            self.stock_df["timestamp"] = pd.to_datetime(self.stock_df["timestamp"], errors="coerce")
+
+        self.stock_df = self.stock_df.sort_values("timestamp").reset_index(drop=True)
+
+        close = self.stock_df["close"]
+        self.stock_df["EMA9"] = close.ewm(span=9, adjust=False).mean()
+        self.stock_df["EMA21"] = close.ewm(span=21, adjust=False).mean()
+        self.stock_df["EMA50"] = close.ewm(span=50, adjust=False).mean()
+
+        typical = (self.stock_df["high"] + self.stock_df["low"] + self.stock_df["close"]) / 3
+        self.stock_df["vwap"] = (typical * self.stock_df["volume"]).cumsum() / self.stock_df["volume"].cumsum()
+
+        ema12 = close.ewm(span=12, adjust=False).mean()
+        ema26 = close.ewm(span=26, adjust=False).mean()
+        self.stock_df["MACD"] = ema12 - ema26
+        self.stock_df["MACD_signal"] = self.stock_df["MACD"].ewm(span=9, adjust=False).mean()
+
+    # ---------------------------------------------------------
+    # STYLE
+    # ---------------------------------------------------------
+    def _configure_chart_style(self):
+        plt.rcParams.update({
+            "figure.facecolor": "#0f0f0f",
+            "axes.facecolor": "#1c1c1c",
+            "savefig.facecolor": "#0f0f0f",
+            "axes.edgecolor": "#444444",
+            "axes.labelcolor": "white",
+            "xtick.color": "white",
+            "ytick.color": "white",
+        })
+
+        market_colors = mpf.make_marketcolors(
+            up="green",
+            down="red",
+            volume="in",
+            edge="black",
+            wick="black",
+        )
+
+        self.plot_style = mpf.make_mpf_style(
+            base_mpf_style="nightclouds",
+            marketcolors=market_colors,
+            facecolor="#262626",
+            gridcolor="#333333",
+        )
+
+    # ---------------------------------------------------------
+    # UI BUILD
+    # ---------------------------------------------------------
+    def _build_chart_area(self):
+        chart_frame = tk.Frame(self.parent, bg="#2b2b2b")
+        chart_frame.pack(fill="both", expand=True, padx=4, pady=4)
+
+        toolbar_frame = tk.Frame(chart_frame, bg="#2b2b2b")
+        toolbar_frame.pack(side="bottom", fill="x")
+
+        canvas_frame = tk.Frame(chart_frame, bg="#0f0f0f")
+        canvas_frame.pack(side="top", fill="both", expand=True)
+
+        # FIGURE
+        self.chart_fig = mpf.figure(
+            figsize=(12, 8),
+            style=self.plot_style,
+            facecolor="#262626"
+        )
+
+        # SUBPLOTS
+        gs = GridSpec(3, 1, height_ratios=[3.5, 1, 1], figure=self.chart_fig, hspace=0.1)
+        self.ax_main = self.chart_fig.add_subplot(gs[0, 0])
+        self.ax_macd = self.chart_fig.add_subplot(gs[1, 0], sharex=self.ax_main)
+        self.ax_vol = self.chart_fig.add_subplot(gs[2, 0], sharex=self.ax_main)
+
+        # CANVAS
+        self.chart_canvas = FigureCanvasTkAgg(self.chart_fig, master=canvas_frame)
+        self.chart_canvas.draw()
+        self.chart_canvas.get_tk_widget().pack(fill="both", expand=True)
+
+        # TOOLBAR
+        self.chart_toolbar = NavigationToolbar2Tk(self.chart_canvas, toolbar_frame)
+        self.chart_toolbar.update()
+        self.chart_toolbar.pack(side="bottom", fill="x")
+
+    # ---------------------------------------------------------
+    # DATA SLICE
+    # ---------------------------------------------------------
+    def _get_slice(self):
+        df = self.stock_df[self.stock_df["timestamp"] <= self.current_time].copy()
+        if df.empty:
+            return df
+
+        if self.resolution == "5min":
+            g = df.set_index("timestamp")
+            ohlc = g.resample("5min", label="right", closed="right").agg({
+                "open": "first",
+                "high": "max",
+                "low": "min",
+                "close": "last",
+                "volume": "sum",
+            }).dropna().reset_index()
+
+            close = ohlc["close"]
+            ohlc["EMA9"] = close.ewm(span=9, adjust=False).mean()
+            ohlc["EMA21"] = close.ewm(span=21, adjust=False).mean()
+            ohlc["EMA50"] = close.ewm(span=50, adjust=False).mean()
+
+            ema12 = close.ewm(span=12, adjust=False).mean()
+            ema26 = close.ewm(span=26, adjust=False).mean()
+            ohlc["MACD"] = ema12 - ema26
+            ohlc["MACD_signal"] = ohlc["MACD"].ewm(span=9, adjust=False).mean()
+            return ohlc
+
+        return df
+
+    # ---------------------------------------------------------
+    # PUBLIC API
+    # ---------------------------------------------------------
+    def render(self):
+        df = self._get_slice()
+        if df.empty:
+            return
+
+        data = df.set_index("timestamp")
+        ohlcv = data[["open", "high", "low", "close", "volume"]]
+
+        # 🔧 SAVE current zoom state BEFORE clearing
+        if not self.first_draw and self.ax_main is not None:
+            self.stored_xlim = self.ax_main.get_xlim()
+            self.stored_ylim = self.ax_main.get_ylim()
+
+        # Clear axes ONLY
+        self.ax_main.clear()
+        self.ax_macd.clear()
+        self.ax_vol.clear()
+
+        addplots = []
+
+        for col, color in [
+            ("vwap", "darkorange"),
+            ("EMA9", "green"),
+            ("EMA21", "blue"),
+            ("EMA50", "purple"),
+        ]:
+            if col in data:
+                addplots.append(
+                    mpf.make_addplot(data[col], ax=self.ax_main, color=color)
+                )
+
+        for col, color in [
+            ("MACD", "magenta"),
+            ("MACD_signal", "cyan"),
+        ]:
+            if col in data:
+                addplots.append(
+                    mpf.make_addplot(data[col], ax=self.ax_macd, color=color)
+                )
+
+        mpf.plot(
+            ohlcv,
+            type="candle",
+            style=self.plot_style,
+            ax=self.ax_main,
+            volume=self.ax_vol,
+            addplot=addplots,
+            returnfig=False,
+            closefig=False,  # 🔒 DO NOT CLOSE THE FIGURE
+        )
+
+        # ✅ Draw trade entry lines
+        for price in getattr(self, "_trade_lines", []):
+            self.ax_main.axhline(
+                price,
+                linestyle="--",
+                linewidth=1.2,
+                color="yellow",
+                alpha=0.8,
+                zorder=5  # Draw on top of candles
+            )
+
+            # Optional: Add price label
+            self.ax_main.text(
+                0.99,
+                price,
+                f" ${price:.2f}",
+                color="yellow",
+                fontsize=8,
+                ha="right",
+                va="center",
+                transform=self.ax_main.get_yaxis_transform(),
+                bbox=dict(boxstyle="round,pad=0.3", facecolor="#1c1c1c", edgecolor="yellow", alpha=0.7)
+            )
+        # 🔧 RESTORE zoom state AFTER rendering
+        if not self.first_draw and self.stored_xlim is not None:
+            self.ax_main.set_xlim(self.stored_xlim)
+            self.ax_main.set_ylim(self.stored_ylim)
+
+        self.first_draw = False
+
+        self.chart_canvas.draw_idle()
+
+    def set_trade_lines(self, price_lines: list):
+        """
+        Set trade entry lines to display on chart.
+
+        Architecture:
+        - Called by parent (Backtesting / BacktestingVisualizerSim)
+        - Visualizer has NO trade logic
+        - Only renders what parent tells it to render
+
+        Args:
+            price_lines: List of entry prices to draw as horizontal lines
+        """
+        self._trade_lines = price_lines
+
+        # Trigger re-render if chart exists
+        if hasattr(self, 'ax_main') and self.ax_main is not None:
+            self.render()
+    def next_candle(self):
+        """Jump to next available candle timestamp"""
+        future = self.stock_df[self.stock_df["timestamp"] > self.current_time]
+        if future.empty:
+            return
+        self.current_time = future.iloc[0]["timestamp"]
+        self.render()
+
+    def prev_candle(self):
+        """Jump to previous available candle timestamp"""
+        past = self.stock_df[self.stock_df["timestamp"] < self.current_time]
+        if past.empty:
+            return
+        self.current_time = past.iloc[-1]["timestamp"]
+        self.render()
+
+    def set_resolution(self, res: str):
+        if res not in ("1min", "5min"):
+            return
+        self.resolution = res
+
+        # 🔧 Clear zoom state when switching resolution
+        self.stored_xlim = None
+        self.stored_ylim = None
+        self.first_draw = True
+
+        self.render()
+
+    def get_current_price(self):
+        df = self._get_slice()
+        if df.empty:
+            return None
+        return float(df.iloc[-1]["close"])
